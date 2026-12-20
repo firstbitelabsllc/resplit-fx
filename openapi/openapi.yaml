@@ -1,0 +1,424 @@
+openapi: 3.1.0
+info:
+  title: Resplit FX API
+  version: 2.0.0
+  summary: Static-first foreign-exchange rates and historical archive contract for Resplit.
+  description: |
+    Public contract for the static-first FX read path served over precomputed
+    per-currency JSON artifacts with zero compute or secrets on the read path.
+  license:
+    name: MIT
+  contact:
+    name: First Bite Labs LLC
+    url: https://fx.resplit.app
+
+servers:
+  - url: https://fx.resplit.app
+    description: Production FX gateway
+
+tags:
+  - name: health
+    description: Liveness.
+  - name: fx
+    description: Static-first FX reads over precomputed per-currency JSON artifacts.
+
+paths:
+  /health:
+    get:
+      tags: [health]
+      operationId: getHealth
+      summary: Liveness probe.
+      description: Returns service identity and a timestamp. No auth, no state.
+      responses:
+        "200":
+          description: Service is up.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example:
+                ok: true
+                service: resplit-currency-api
+                environment: production
+                release: resplit-fx
+                timestamp: "2026-05-30T12:00:00Z"
+
+  /quote:
+    get:
+      tags: [fx]
+      operationId: getQuote
+      summary: Single FX rate for a date.
+      description: |
+        Resolves `from`->`to` for `date` against the static archive, with prior-day
+        and today fallbacks. `from == to` returns rate 1.
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: date
+          in: query
+          required: true
+          description: Requested date (YYYY-MM-DD).
+          schema:
+            $ref: "#/components/schemas/IsoDate"
+      responses:
+        "200":
+          description: Resolved quote.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              schema: { type: string }
+              example: "public, s-maxage=3600, stale-while-revalidate=86400"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Quote"
+              example:
+                from: AED
+                to: USD
+                requestedDate: "2026-02-27"
+                resolvedDate: "2026-02-27"
+                rate: 0.2722
+                resolutionKind: exact
+                warning: null
+        "400":
+          $ref: "#/components/responses/InvalidQuery"
+        "502":
+          $ref: "#/components/responses/Upstream"
+
+  /history:
+    get:
+      tags: [fx]
+      operationId: getHistory
+      summary: FX rate series over a date range.
+      description: |
+        Returns one point per available date in `[start, end]` plus a coverage
+        block describing requested vs. available days and archive gaps.
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: start
+          in: query
+          required: true
+          description: Inclusive range start (YYYY-MM-DD).
+          schema:
+            $ref: "#/components/schemas/IsoDate"
+        - name: end
+          in: query
+          required: true
+          description: Inclusive range end (YYYY-MM-DD). Must be >= start.
+          schema:
+            $ref: "#/components/schemas/IsoDate"
+      responses:
+        "200":
+          description: Rate series with coverage.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/History"
+        "400":
+          $ref: "#/components/responses/InvalidQuery"
+        "502":
+          $ref: "#/components/responses/Upstream"
+
+  /coverage:
+    get:
+      tags: [fx]
+      operationId: getCoverage
+      summary: Quote and history coverage diagnostics.
+      description: |
+        Reconciles the anchor-date quote against the trailing history window,
+        reporting lag days, staleness against the anchor date, mismatch counts,
+        and diagnostic signals.
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: anchorDate
+          in: query
+          required: false
+          description: Anchor date (YYYY-MM-DD). Defaults to today UTC.
+          schema:
+            $ref: "#/components/schemas/IsoDate"
+        - name: days
+          in: query
+          required: false
+          description: Trailing window size in days (1-365). Defaults to 30.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 365
+      responses:
+        "200":
+          description: Pair coverage and freshness diagnostics report.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Cache-Control:
+              schema: { type: string }
+              example: "no-store"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coverage"
+        "400":
+          $ref: "#/components/responses/InvalidQuery"
+        "502":
+          $ref: "#/components/responses/Upstream"
+
+components:
+  parameters:
+    From:
+      name: from
+      in: query
+      required: true
+      description: Source ISO-4217 currency code (3 letters).
+      schema:
+        $ref: "#/components/schemas/CurrencyCode"
+    To:
+      name: to
+      in: query
+      required: true
+      description: Target ISO-4217 currency code (3 letters).
+      schema:
+        $ref: "#/components/schemas/CurrencyCode"
+
+  headers:
+    XRequestId:
+      description: Correlation id echoed on every response.
+      schema:
+        type: string
+
+  responses:
+    InvalidQuery:
+      description: Missing or malformed query parameters.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: INVALID_QUERY
+            message: "Expected from, to, and date query params"
+            requestId: "req_abc123"
+    NotFound:
+      description: No data for the requested resource.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: NOT_FOUND
+            message: "Route not found"
+            requestId: "req_abc123"
+    Upstream:
+      description: Static archive or upstream dependency failed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: UPSTREAM_FAILED
+            message: "Fetch failed: 503"
+            requestId: "req_abc123"
+
+  schemas:
+    CurrencyCode:
+      type: string
+      pattern: "^[A-Za-z]{3}$"
+      description: ISO-4217 three-letter currency code (case-insensitive).
+      examples: ["USD", "AED", "EUR"]
+
+    IsoDate:
+      type: string
+      format: date
+      pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+      description: Calendar date in YYYY-MM-DD.
+      examples: ["2026-02-27"]
+
+    Health:
+      type: object
+      additionalProperties: false
+      required: [ok, service, environment, release, timestamp]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        service:
+          type: string
+          const: resplit-currency-api
+        environment:
+          type: string
+          examples: ["production"]
+        release:
+          type: string
+          examples: ["resplit-fx"]
+        timestamp:
+          type: string
+          format: date-time
+
+    Quote:
+      type: object
+      additionalProperties: false
+      required: [from, to, requestedDate, resolvedDate, rate, resolutionKind, warning]
+      properties:
+        from:
+          $ref: "#/components/schemas/CurrencyCode"
+        to:
+          $ref: "#/components/schemas/CurrencyCode"
+        requestedDate:
+          $ref: "#/components/schemas/IsoDate"
+        resolvedDate:
+          $ref: "#/components/schemas/IsoDate"
+        rate:
+          type: number
+          exclusiveMinimum: 0
+          description: Multiply a `from` amount by this to get `to`.
+        resolutionKind:
+          type: string
+          enum: [exact, prior_day_fallback, today_fallback]
+        warning:
+          type: [string, "null"]
+          description: Human-readable note when a fallback was used.
+
+    HistoryPoint:
+      type: object
+      additionalProperties: false
+      required: [date, rate]
+      properties:
+        date:
+          $ref: "#/components/schemas/IsoDate"
+        rate:
+          type: number
+          exclusiveMinimum: 0
+
+    CoverageBlock:
+      type: object
+      additionalProperties: false
+      required:
+        [requestedDays, availableDays, missingDayCount, returnedRange, archiveLatestDate, archiveGapCount]
+      properties:
+        requestedDays:
+          type: integer
+          minimum: 0
+        availableDays:
+          type: integer
+          minimum: 0
+        missingDayCount:
+          type: integer
+          minimum: 0
+        returnedRange:
+          type: object
+          additionalProperties: false
+          required: [start, end]
+          properties:
+            start:
+              type: [string, "null"]
+              format: date
+            end:
+              type: [string, "null"]
+              format: date
+        archiveLatestDate:
+          type: [string, "null"]
+          format: date
+        archiveGapCount:
+          type: integer
+          minimum: 0
+        absentDates:
+          type: array
+          description: >-
+            Archive dates in range whose snapshot has no valid rate for one or both
+            pair currencies. No rate is substituted for these dates.
+          items:
+            type: object
+            additionalProperties: false
+            required: [date, currencies]
+            properties:
+              date:
+                $ref: "#/components/schemas/IsoDate"
+              currencies:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CurrencyCode"
+
+    History:
+      type: object
+      additionalProperties: false
+      required: [from, to, start, end, points, coverage]
+      properties:
+        from:
+          $ref: "#/components/schemas/CurrencyCode"
+        to:
+          $ref: "#/components/schemas/CurrencyCode"
+        start:
+          $ref: "#/components/schemas/IsoDate"
+        end:
+          $ref: "#/components/schemas/IsoDate"
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryPoint"
+        coverage:
+          $ref: "#/components/schemas/CoverageBlock"
+
+    Freshness:
+      type: object
+      additionalProperties: false
+      required: [quoteResolvedLagDays, archiveLatestLagDays, staleAgainstAnchor]
+      properties:
+        quoteResolvedLagDays:
+          type: [integer, "null"]
+        archiveLatestLagDays:
+          type: [integer, "null"]
+        staleAgainstAnchor:
+          type: boolean
+
+    Coverage:
+      type: object
+      additionalProperties: false
+      required:
+        [checkedAt, from, to, anchorDate, requestedDays, quote, historyCoverage, freshness, mismatchCount, quoteMismatchCount, signals]
+      properties:
+        checkedAt:
+          type: string
+          format: date-time
+        from:
+          $ref: "#/components/schemas/CurrencyCode"
+        to:
+          $ref: "#/components/schemas/CurrencyCode"
+        anchorDate:
+          $ref: "#/components/schemas/IsoDate"
+        requestedDays:
+          type: integer
+          minimum: 1
+        quote:
+          $ref: "#/components/schemas/Quote"
+        historyCoverage:
+          $ref: "#/components/schemas/CoverageBlock"
+        freshness:
+          $ref: "#/components/schemas/Freshness"
+        mismatchCount:
+          type: integer
+          minimum: 0
+        quoteMismatchCount:
+          type: integer
+          minimum: 0
+        signals:
+          type: array
+          items:
+            type: string
+
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+        requestId:
+          type: string
+        traceId:
+          type: string

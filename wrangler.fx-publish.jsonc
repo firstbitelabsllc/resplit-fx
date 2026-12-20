@@ -1,0 +1,35 @@
+// Daily FX rate publisher Worker. Separate from wrangler.jsonc (`resplit-fx`) so
+// the Pages-write token never sits in the public FX read Worker.
+{
+  "name": "resplit-fx-publish",
+  "main": "worker/src/fx-publish/entry.mjs",
+  "compatibility_date": "2026-03-17",
+  "compatibility_flags": ["nodejs_compat"],
+  // Retry hourly from 01:00 to 23:00 UTC until today's upstream EUR table lands.
+  // Once today is published, the idempotency gate stops after three GETs with no writes.
+  "triggers": {
+    "crons": ["0 1-23 * * *"]
+  },
+  "limits": {
+    "cpu_ms": 300000
+  },
+  "workers_dev": true,
+  "upload_source_maps": true,
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
+  },
+  "rules": [
+    { "type": "Text", "globs": ["**/country.json"], "fallthrough": true }
+  ],
+  "vars": {
+    "ASSET_BASE_URL": "https://resplit-currency-api.pages.dev",
+    "PAGES_PROJECT_NAME": "resplit-currency-api",
+    "PAGES_PRODUCTION_BRANCH": "main",
+    "SENTRY_ENVIRONMENT": "production",
+    "SENTRY_TRACES_RATE": "0"
+  },
+  // Secret names only. Configure via `wrangler secret put`.
+  "secrets": {
+    "required": ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_PAGES_API_TOKEN", "SENTRY_DSN"]
+  }
+}

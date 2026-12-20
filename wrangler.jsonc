@@ -1,0 +1,20 @@
+{
+  "name": "resplit-fx",
+  "main": "worker/src/worker-entry.mjs",
+  "compatibility_date": "2026-03-17",
+  "compatibility_flags": ["nodejs_compat"],
+  // Daily 13:00 UTC FX canary.
+  "triggers": {
+    "crons": ["0 13 * * *"]
+  },
+  "workers_dev": true,
+  "upload_source_maps": true,
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
+  },
+  "vars": {
+    "ASSET_BASE_URL": "https://resplit-currency-api.pages.dev",
+    "SENTRY_ENVIRONMENT": "production",
+    "SENTRY_TRACES_RATE": "0.05"
+  }
+}

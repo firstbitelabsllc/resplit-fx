@@ -1,0 +1,7 @@
+.git
+node_modules
+.wrangler
+tests
+reports
+*.md
+.DS_Store
