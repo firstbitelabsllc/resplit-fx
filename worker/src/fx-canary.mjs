@@ -2,12 +2,14 @@ import {
   buildFxCoverageReport,
   summarizeFxCoverageReport,
 } from './fx-diagnostics.mjs'
+import { fetchArchiveManifest } from './fx-contract.mjs'
 import {
   dateDaysBefore,
   todayDateString,
 } from './date-utils.mjs'
 
 const DEFAULT_FX_CANARY_ANCHOR_OFFSETS = [0, 7, 30, 180]
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 
 /**
  * @param {Date} [today]
@@ -18,6 +20,99 @@ export function defaultFxCanaryAnchorDates(today = new Date()) {
   return [...new Set(
     DEFAULT_FX_CANARY_ANCHOR_OFFSETS.map((days) => dateDaysBefore(todayDate, days))
   )]
+}
+
+/**
+ * Resolves default canary anchor dates against the archive manifest so an
+ * accepted, isolated 1-day interior historical gap (strictly bracketed by
+ * day-1 and day+1 inside earliestDate..latestDate) shifts only that historical
+ * offset (7/30/180d) to day-1 instead of false-paging.
+ *
+ * Never shifts offset 0 (today), edge gaps, multi-day gaps, dates missing
+ * day-1 or day+1, or dates already listed in availableDates.
+ *
+ * @param {{
+ *   today?: Date
+ *   baseUrl?: string
+ *   store?: unknown
+ *   storageFormat?: 'compact' | 'legacy'
+ *   fetchImpl?: typeof fetch
+ * }} [options]
+ * @returns {Promise<{
+ *   anchorDates: string[]
+ *   adjustedHistoricalAnchors: Array<{ requestedDate: string, resolvedDate: string, reason: 'isolated_interior_archive_gap' }>
+ * }>}
+ */
+export async function resolveDefaultFxCanaryAnchorDates({
+  today = new Date(),
+  baseUrl,
+  store,
+  storageFormat,
+  fetchImpl = fetch,
+} = {}) {
+  const rawDates = defaultFxCanaryAnchorDates(today)
+  if (rawDates.length <= 1) {
+    return { anchorDates: rawDates, adjustedHistoricalAnchors: [] }
+  }
+
+  let manifest
+  try {
+    manifest = await fetchArchiveManifest({ baseUrl, store, storageFormat, fetchImpl })
+  } catch {
+    return { anchorDates: rawDates, adjustedHistoricalAnchors: [] }
+  }
+
+  if (typeof manifest.latestDate !== 'string' || !ISO_DATE_PATTERN.test(manifest.latestDate)) {
+    return { anchorDates: rawDates, adjustedHistoricalAnchors: [] }
+  }
+
+  const validDates = manifest.availableDates
+    .filter(date => typeof date === 'string' && ISO_DATE_PATTERN.test(date))
+    .sort((lhs, rhs) => lhs.localeCompare(rhs))
+  if (validDates.length === 0) {
+    return { anchorDates: rawDates, adjustedHistoricalAnchors: [] }
+  }
+
+  const availableSet = new Set(validDates)
+  const earliestDate = validDates[0]
+  const latestDate = manifest.latestDate
+  if (!availableSet.has(latestDate)) {
+    return { anchorDates: rawDates, adjustedHistoricalAnchors: [] }
+  }
+
+  const todayDate = rawDates[0]
+  const resolvedDates = [todayDate]
+  const usedDates = new Set([todayDate])
+  /** @type {Array<{ requestedDate: string, resolvedDate: string, reason: 'isolated_interior_archive_gap' }>} */
+  const adjustedHistoricalAnchors = []
+
+  for (const requestedDate of rawDates.slice(1)) {
+    const prevDate = dateDaysBefore(requestedDate, 1)
+    const nextDate = dateDaysBefore(requestedDate, -1)
+    const isIsolatedInteriorGap =
+      requestedDate < todayDate &&
+      requestedDate > earliestDate &&
+      requestedDate < latestDate &&
+      !availableSet.has(requestedDate) &&
+      availableSet.has(prevDate) &&
+      availableSet.has(nextDate) &&
+      !usedDates.has(prevDate)
+
+    if (isIsolatedInteriorGap) {
+      resolvedDates.push(prevDate)
+      usedDates.add(prevDate)
+      adjustedHistoricalAnchors.push({
+        requestedDate,
+        resolvedDate: prevDate,
+        reason: 'isolated_interior_archive_gap',
+      })
+    } else {
+      resolvedDates.push(requestedDate)
+      usedDates.add(requestedDate)
+    }
+  }
+
+  return { anchorDates: resolvedDates, adjustedHistoricalAnchors }
 }
 
 const DEFAULT_FX_CANARY_PAIRS = [
@@ -43,11 +138,25 @@ export async function runFxCanary({
   anchorDates,
   days = 30,
   baseUrl,
+  store,
+  storageFormat,
   fetchImpl = fetch,
   buildReport = buildFxCoverageReport,
 } = {}) {
   const results = []
-  const datesToCheck = anchorDates ?? (anchorDate ? [anchorDate] : defaultFxCanaryAnchorDates())
+  let datesToCheck
+  let adjustedHistoricalAnchors = []
+  if (anchorDates !== undefined) {
+    datesToCheck = anchorDates
+  } else if (anchorDate) {
+    datesToCheck = [anchorDate]
+  } else if (buildReport === buildFxCoverageReport) {
+    const resolved = await resolveDefaultFxCanaryAnchorDates({ baseUrl, store, storageFormat, fetchImpl })
+    datesToCheck = resolved.anchorDates
+    adjustedHistoricalAnchors = resolved.adjustedHistoricalAnchors
+  } else {
+    datesToCheck = defaultFxCanaryAnchorDates()
+  }
 
   if (!Array.isArray(pairs) || pairs.length === 0) {
     return {
@@ -57,6 +166,7 @@ export async function runFxCanary({
       quoteMismatchCount: 0,
       failureCount: 1,
       error: 'FX canary received zero pairs to check',
+      adjustedHistoricalAnchors,
       results,
     }
   }
@@ -69,6 +179,7 @@ export async function runFxCanary({
       quoteMismatchCount: 0,
       failureCount: 1,
       error: 'FX canary received zero anchor dates to check',
+      adjustedHistoricalAnchors,
       results,
     }
   }
@@ -82,6 +193,8 @@ export async function runFxCanary({
           anchorDate: dateToCheck,
           days,
           baseUrl,
+          store,
+          storageFormat,
           fetchImpl,
         })
         const quote = report?.quote
@@ -140,6 +253,7 @@ export async function runFxCanary({
     mismatchCount,
     quoteMismatchCount,
     failureCount,
+    adjustedHistoricalAnchors,
     results,
   }
 }

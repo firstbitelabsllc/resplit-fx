@@ -472,7 +472,6 @@ const TRACE_PROPAGATION_TARGETS = [
   // Anchored on `//` (URL host start) so `resplit.app.evil.com` does NOT match
   // and a bare host with no subdomain still does.
   /\/\/([a-z0-9-]+\.)*resplit\.app(\/|:|$)/,
-  /\/\/([a-z0-9-]+\.)*resplit-currency-api\.pages\.dev(\/|:|$)/,
 ]
 
 /**
@@ -580,10 +579,11 @@ export function resolveWorkerRelease(env) {
  * @returns {{ surface: string, runtime: string, environment: string, release: string | null }}
  */
 function getRuntimeMetadata(env) {
+  const environment = typeof env?.SENTRY_ENVIRONMENT === 'string' ? env.SENTRY_ENVIRONMENT.trim() : ''
   return {
     surface: SURFACE,
     runtime: 'worker',
-    environment: env.SENTRY_ENVIRONMENT || 'production',
+    environment: environment || 'production',
     release: resolveWorkerRelease(env),
   }
 }
@@ -937,7 +937,9 @@ export async function captureFxCanaryIncident(report, requestId, env) {
       scope.setContext('fxCanary', {
         checkedAt: report.checkedAt,
         mismatchCount: report.mismatchCount,
+        quoteMismatchCount: report.quoteMismatchCount ?? null,
         failureCount: report.failureCount,
+        adjustedHistoricalAnchors: report.adjustedHistoricalAnchors ?? [],
         failingChecks,
         requestId,
       })

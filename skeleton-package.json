@@ -1,9 +1,0 @@
-{
-  "name": "@firstbitelabsllc/resplit-currency-api",
-  "main": "index.js",
-  "version": "YYYY.MM.DD",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/firstbitelabsllc/resplit-currency-api.git"
-  }
-}

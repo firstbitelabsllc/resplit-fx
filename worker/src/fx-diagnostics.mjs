@@ -30,6 +30,8 @@ export async function buildFxCoverageReport({
   anchorDate,
   fetchImpl = fetch,
   baseUrl,
+  store,
+  storageFormat,
 }) {
   const fromCode = normalizeCurrencyCode(from)
   const toCode = normalizeCurrencyCode(to)
@@ -44,6 +46,8 @@ export async function buildFxCoverageReport({
       date: normalizedAnchorDate,
       fetchImpl,
       baseUrl,
+      store,
+      storageFormat,
     }),
     buildFxHistoryResponse({
       from: fromCode,
@@ -52,6 +56,8 @@ export async function buildFxCoverageReport({
       end: normalizedAnchorDate,
       fetchImpl,
       baseUrl,
+      store,
+      storageFormat,
     }),
   ])
 

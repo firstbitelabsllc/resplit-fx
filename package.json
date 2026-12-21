@@ -1,23 +1,16 @@
 {
   "name": "resplit-fx",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Multi-source daily FX rate publisher and static-first Cloudflare Worker gateway covering 166 currencies.",
+  "description": "Compact R2 daily FX rate publisher and edge-computed Cloudflare Worker gateway covering 166 currencies.",
   "scripts": {
-    "generate": "node currscript.js",
     "backfill:history": "node scripts/backfill-history-snapshots.js",
-    "validate": "node scripts/validate-package.js",
-    "validate:release": "STRICT_HISTORY_COVERAGE=1 node scripts/validate-package.js",
-    "test": "node --test tests/*.test.js",
-    "smoke:deploy": "node scripts/smoke-check-deploy.js",
-    "check:publish": "npm run generate && npm run validate && npm run test",
-    "check": "npm run generate && npm run validate:release && npm test"
+    "backfill:compact": "node scripts/fx-backfill.mjs",
+    "migrate:r2": "node scripts/fx-migrate-to-r2.mjs",
+    "test": "node --test tests/*.test.js"
   },
   "dependencies": {
-    "@noble/hashes": "1.8.0",
-    "@sentry/cloudflare": "^10.44.0",
-    "@sentry/node": "^10.54.0",
-    "fs-extra": "^11.2.0"
+    "@sentry/cloudflare": "^10.44.0"
   },
   "devDependencies": {
     "wrangler": "4.114.0",

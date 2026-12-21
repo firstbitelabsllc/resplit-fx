@@ -1,35 +1,39 @@
-// Daily FX rate publisher Worker. Separate from wrangler.jsonc (`resplit-fx`) so
-// the Pages-write token never sits in the public FX read Worker.
+// Compact R2 daily FX publisher Worker (`resplit-fx-publish-compact`).
+// Isolated from the public read Worker (`wrangler.jsonc`) so R2 write access
+// stays strictly off the public read path. Publishes 6 compact EUR-base objects
+// (immutable snapshot + immutable year -> CAS manifest -> derived aliases).
+//
+// SAFETY: Named `resplit-fx-publish-compact` (NOT `resplit-fx-publish`) so it
+// can run in parallel alongside legacy Pages publishing during Phases 1-3 and
+// never halts legacy `resplit-currency-api.pages.dev` updates before Phase 4.
 {
-  "name": "resplit-fx-publish",
+  "name": "resplit-fx-publish-compact",
   "main": "worker/src/fx-publish/entry.mjs",
   "compatibility_date": "2026-03-17",
   "compatibility_flags": ["nodejs_compat"],
   // Retry hourly from 01:00 to 23:00 UTC until today's upstream EUR table lands.
-  // Once today is published, the idempotency gate stops after three GETs with no writes.
+  // Once today is published, the idempotency gate stops after 2 R2 reads with 0 writes.
   "triggers": {
     "crons": ["0 1-23 * * *"]
-  },
-  "limits": {
-    "cpu_ms": 300000
   },
   "workers_dev": true,
   "upload_source_maps": true,
   "version_metadata": {
     "binding": "CF_VERSION_METADATA"
   },
-  "rules": [
-    { "type": "Text", "globs": ["**/country.json"], "fallthrough": true }
+  "r2_buckets": [
+    {
+      "binding": "FX_ARCHIVE",
+      "bucket_name": "resplit-fx-archive"
+    }
   ],
   "vars": {
-    "ASSET_BASE_URL": "https://resplit-currency-api.pages.dev",
-    "PAGES_PROJECT_NAME": "resplit-currency-api",
-    "PAGES_PRODUCTION_BRANCH": "main",
     "SENTRY_ENVIRONMENT": "production",
     "SENTRY_TRACES_RATE": "0"
   },
   // Secret names only. Configure via `wrangler secret put`.
+  // No Cloudflare Pages API write token is required in the R2 compact architecture.
   "secrets": {
-    "required": ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_PAGES_API_TOKEN", "SENTRY_DSN"]
+    "required": ["SENTRY_DSN"]
   }
 }

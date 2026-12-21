@@ -1,5 +1,12 @@
+// Public FX read gateway Worker (`resplit-fx-gateway`).
+// Reads compact EUR-base daily snapshots directly from R2 (`FX_ARCHIVE`) and
+// computes deterministic IEEE-754 cross-rates at the edge. Zero write secrets.
+//
+// SAFETY: Named `resplit-fx-gateway` (NOT `resplit-fx`) so deploying this repo
+// never overwrites the legacy monorepo `resplit-fx` Worker that still serves
+// `/ocr/*` receipt scanning until FX paths are routed independently.
 {
-  "name": "resplit-fx",
+  "name": "resplit-fx-gateway",
   "main": "worker/src/worker-entry.mjs",
   "compatibility_date": "2026-03-17",
   "compatibility_flags": ["nodejs_compat"],
@@ -12,8 +19,15 @@
   "version_metadata": {
     "binding": "CF_VERSION_METADATA"
   },
+  "r2_buckets": [
+    {
+      "binding": "FX_ARCHIVE",
+      "bucket_name": "resplit-fx-archive"
+    }
+  ],
   "vars": {
-    "ASSET_BASE_URL": "https://resplit-currency-api.pages.dev",
+    "ASSET_BASE_URL": "https://fx-archive.resplit.app",
+    "FX_STORAGE_FORMAT": "compact",
     "SENTRY_ENVIRONMENT": "production",
     "SENTRY_TRACES_RATE": "0.05"
   }

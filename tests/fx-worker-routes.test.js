@@ -103,7 +103,7 @@ function createArchiveFetchStub(availableDates, rates = { eur: 1, usd: 1.2, aed:
 
   return async input => {
     const url = String(input)
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return makeJsonResponse({
         earliestDate: availableDates[0] ?? null,
         latestDate: availableDates.at(-1) ?? null,
@@ -113,7 +113,7 @@ function createArchiveFetchStub(availableDates, rates = { eur: 1, usd: 1.2, aed:
       })
     }
 
-    const match = url.match(/\/archive-years\/(\d{4})\.min\.json$/)
+    const match = url.match(/\/archive-years\/(\d{4})\.json$/)
     if (match) {
       return makeJsonResponse({
         year: match[1],
@@ -338,7 +338,7 @@ test('worker quote route rejects a manifest-unsupported currency as an invalid q
 
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return makeJsonResponse({
         earliestDate: '2026-02-20',
         latestDate: '2026-03-16',
@@ -371,14 +371,14 @@ test('worker quote route returns cache headers and stable request id', async () 
   const { handleRequest } = await import('../worker/src/index.mjs')
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/latest/aed.json')) {
+    if (url.endsWith('/latest.json')) {
       return makeJsonResponse({
         date: '2026-02-23',
-        from: 'aed',
-        rates: { usd: 0.272295 },
+        base: 'eur',
+        rates: { eur: 1, aed: 4, usd: 4 * 0.272295 },
       })
     }
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return new Response('missing', { status: 500 })
     }
     throw new Error(`Unexpected URL: ${url}`)
@@ -416,7 +416,7 @@ test('worker quote route emits correlated telemetry when a year outage recovers 
   await withCapturedConsole('warn', async lines => {
     await withStubbedFetch(async input => {
       const url = String(input)
-      if (url.endsWith('/archive-manifest.min.json')) {
+      if (url.endsWith('/archive-manifest.json')) {
         return makeJsonResponse({
           earliestDate: '2026-02-20',
           latestDate: '2026-03-16',
@@ -425,14 +425,14 @@ test('worker quote route emits correlated telemetry when a year outage recovers 
           supportedCurrencies: ['aed', 'eur', 'usd'],
         })
       }
-      if (url.endsWith('/archive-years/2026.min.json')) {
+      if (url.endsWith('/archive-years/2026.json')) {
         return new Response('archive down', { status: 503 })
       }
-      if (url.endsWith('/latest/aed.json')) {
+      if (url.endsWith('/latest.json')) {
         return makeJsonResponse({
           date: '2026-03-16',
-          from: 'aed',
-          rates: { usd: 0.272295 },
+          base: 'eur',
+          rates: { eur: 1, aed: 4, usd: 4 * 0.272295 },
         })
       }
       throw new Error(`Unexpected URL: ${url}`)
@@ -558,7 +558,7 @@ test('worker history route rejects a manifest-unsupported currency as an invalid
 
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return makeJsonResponse({
         earliestDate: '2026-02-20',
         latestDate: '2026-03-16',
@@ -1143,4 +1143,142 @@ test('worker cron route keeps the truthful canary report when the diagnostics co
     errorLines.some(line => line.startsWith('[FX_CANARY] status=500 ok=false')),
     'expected the failing diagnostics sink to receive the canary summary'
   )
+})
+
+// Port of #4341: isolated 1-day interior historical gaps shift only that
+// historical offset (7/30/180d) to day-1 while never shifting offset 0 (today),
+// multi-day gaps, edge gaps, or explicit caller anchorDates.
+test('default FX canary shifts isolated 1-day interior historical gaps without false-paging (30d & 7d offsets)', async t => {
+  const { handleRequest } = await import('../worker/src/index.mjs')
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-21T13:00:36Z') })
+
+  const availableDates = enumerateDates('2026-05-01', '2026-12-21').filter(
+    date => date !== '2026-11-21' && date !== '2026-12-03'
+  )
+
+  await withStubbedFetch(createArchiveFetchStub(availableDates), async () => {
+    const response = await handleRequest(
+      new Request('https://example.workers.dev/cron/fx-canary', {
+        headers: {
+          authorization: 'Bearer top-secret',
+          'x-request-id': 'req-canary-2026-12-21-gap',
+        },
+      }),
+      {
+        ASSET_BASE_URL: 'https://example-assets.dev',
+        CRON_SECRET: 'top-secret',
+      }
+    )
+
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.ok, true)
+    assert.equal(body.quoteMismatchCount, 0)
+    assert.equal(body.failureCount, 0)
+    assert.equal(body.results.length, 12)
+    assert.ok(body.mismatchCount > 0, 'coverage gaps in 30d window must remain visible')
+    assert.deepEqual(
+      [...new Set(body.results.map(result => result.anchorDate))],
+      ['2026-12-21', '2026-12-14', '2026-11-20', '2026-06-24']
+    )
+    assert.deepEqual(body.adjustedHistoricalAnchors, [
+      {
+        requestedDate: '2026-11-21',
+        resolvedDate: '2026-11-20',
+        reason: 'isolated_interior_archive_gap',
+      },
+    ])
+  })
+})
+
+test('default FX canary shifts isolated 1-day interior gap via R2 FX_ARCHIVE binding without network fetch', async t => {
+  const { handleRequest } = await import('../worker/src/index.mjs')
+  const { createMemoryR2Bucket, createR2ArchiveStore } = await import('../worker/src/fx-store.mjs')
+  const { buildCompactPackage } = await import('../worker/src/fx-publish/compact-publish.mjs')
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-10T13:00:36Z') })
+
+  const rates = { eur: 1, usd: 1.2, aed: 4, myr: 5 }
+  const availableDates = enumerateDates('2026-05-01', '2026-12-10').filter(
+    date => date !== '2026-12-03' && date !== '2026-11-21'
+  )
+  const pkg = await buildCompactPackage({
+    dateToday: '2026-12-10',
+    latestRates: rates,
+    archiveSnapshots: availableDates.map(date => ({ date, rates })),
+    generatedAt: '2026-12-10T01:00:00.000Z',
+  })
+  const bucket = createMemoryR2Bucket()
+  const store = createR2ArchiveStore(bucket)
+  for (const [year, text] of pkg.yearTexts.entries()) {
+    await store.putYearImmutable(year, text, pkg.yearDigests[year])
+  }
+  await store.commitManifest(pkg.manifestText, { expectedEtag: null, sha256: pkg.manifestSha256 })
+  for (const [year, text] of pkg.yearTexts.entries()) {
+    await store.putYear(year, text, pkg.yearDigests[year])
+  }
+  await store.putMeta(pkg.metaText, pkg.metaSha256)
+  await store.putLatest(pkg.latestText, pkg.latestSha256)
+
+  await withStubbedFetch(async url => { throw new Error(`R2 canary must not hit network: ${url}`) }, async () => {
+    const response = await handleRequest(
+      new Request('https://example.workers.dev/cron/fx-canary', {
+        headers: { authorization: 'Bearer top-secret' },
+      }),
+      { FX_ARCHIVE: bucket, CRON_SECRET: 'top-secret' }
+    )
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.ok, true)
+    assert.equal(body.quoteMismatchCount, 0)
+    assert.deepEqual(body.adjustedHistoricalAnchors, [
+      {
+        requestedDate: '2026-12-03',
+        resolvedDate: '2026-12-02',
+        reason: 'isolated_interior_archive_gap',
+      },
+    ])
+  })
+})
+
+test('default FX canary still pages when today is missing, on multi-day/edge gaps, or explicit anchorDates', async t => {
+  const { handleRequest } = await import('../worker/src/index.mjs')
+  const { runFxCanary } = await import('../worker/src/fx-canary.mjs')
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-21T13:00:36Z') })
+
+  // Missing today (offset 0) MUST page.
+  await withStubbedFetch(createArchiveFetchStub(enumerateDates('2026-05-01', '2026-12-20')), async () => {
+    const res = await handleRequest(
+      new Request('https://example.workers.dev/cron/fx-canary', { headers: { authorization: 'Bearer top-secret' } }),
+      { ASSET_BASE_URL: 'https://example-assets.dev', CRON_SECRET: 'top-secret' }
+    )
+    assert.equal(res.status, 500)
+    const body = await res.json()
+    assert.equal(body.ok, false)
+    assert.deepEqual(body.adjustedHistoricalAnchors, [])
+  })
+
+  // Multi-day gap (missing 2026-11-20 & 2026-11-21) MUST page.
+  await withStubbedFetch(
+    createArchiveFetchStub(enumerateDates('2026-05-01', '2026-12-21').filter(d => d !== '2026-11-20' && d !== '2026-11-21')),
+    async () => {
+      const res = await handleRequest(
+        new Request('https://example.workers.dev/cron/fx-canary', { headers: { authorization: 'Bearer top-secret' } }),
+        { ASSET_BASE_URL: 'https://example-assets.dev', CRON_SECRET: 'top-secret' }
+      )
+      assert.equal(res.status, 500)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.deepEqual(body.adjustedHistoricalAnchors, [])
+    }
+  )
+
+  // Explicit anchorDates targeting an isolated gap MUST NOT shift.
+  const explicitReport = await runFxCanary({
+    anchorDates: ['2026-11-21'],
+    baseUrl: 'https://example-assets.dev',
+    fetchImpl: createArchiveFetchStub(enumerateDates('2026-05-01', '2026-12-21').filter(d => d !== '2026-11-21')),
+  })
+  assert.equal(explicitReport.ok, false)
+  assert.equal(explicitReport.quoteMismatchCount, 3)
+  assert.deepEqual(explicitReport.adjustedHistoricalAnchors, [])
 })

@@ -27,11 +27,13 @@ export const DAILY_PUBLISH_MONITOR_CONFIG = {
 
 export function createPublishMonitoring(env, sdk, { writeLine = defaultWriteLine } = {}) {
   const enabled = Boolean(env.SENTRY_DSN)
+  const explicitRelease = typeof env?.SENTRY_RELEASE === 'string' ? env.SENTRY_RELEASE.trim() : ''
+  const cfVersionId = typeof env?.CF_VERSION_METADATA?.id === 'string' ? env.CF_VERSION_METADATA.id.trim() : ''
   const runtime = {
     surface: SURFACE,
     runtime: 'worker',
-    environment: env.SENTRY_ENVIRONMENT || 'production',
-    release: env.SENTRY_RELEASE || env.CF_VERSION_METADATA?.id || null,
+    environment: (typeof env?.SENTRY_ENVIRONMENT === 'string' && env.SENTRY_ENVIRONMENT.trim()) || 'production',
+    release: explicitRelease || cfVersionId || null,
     workflow: WORKFLOW
   }
 

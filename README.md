@@ -2,21 +2,21 @@
 
 [![CI](https://github.com/firstbitelabsllc/resplit-fx/actions/workflows/ci.yml/badge.svg)](https://github.com/firstbitelabsllc/resplit-fx/actions/workflows/ci.yml)
 ![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
-![Cloudflare Workers + Pages](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20Pages-F38020?logo=cloudflare&logoColor=white)
+![Cloudflare Workers + R2](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20R2-F38020?logo=cloudflare&logoColor=white)
 [![OpenAPI 3.1](https://img.shields.io/badge/OpenAPI-3.1-6BA539?logo=openapiinitiative&logoColor=white)](openapi/openapi.yaml)
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Daily foreign-exchange rate publisher and static-first Cloudflare Worker gateway covering 166 currencies for [Resplit](https://www.resplit.app).
+Daily foreign-exchange rate publisher and edge-computed Cloudflare Worker gateway covering 166 currencies for [Resplit](https://www.resplit.app).
 
 ## Overview
 
-Resplit FX separates **write-path rate reconciliation** from **read-path edge serving** so upstream provider outages cannot poison live quotes and publishing credentials never sit in the public read Worker.
+Resplit FX stores **one compact SHA-256-hashed EUR-base snapshot per day (~4 KB/day)** in Cloudflare R2 and computes cross-rates (`to / from`) deterministically at the Worker edge in binary64 IEEE-754 arithmetic. Write credentials stay isolated in the publisher Worker, separate from the public read gateway.
 
-- **2-of-N multi-source quorum:** Fetches EUR-base rates from independent providers (`open.er-api.com`, `frankfurter.app` ECB), enforces a `96h` freshness window and coverage gate, and accepts each currency only when agreeing providers sit within `0.5%` tolerance (`QuorumTolerance = 0.005`).
-- **Atomic manifest publishing:** Pre-marshals every per-currency JSON file before writing, commits `meta.json` strictly last so readers never see partial state, and returns a structured `*fx.PartialPublishError` on mid-publish write failures.
-- **Credential-isolated publishers:** Publishing runs in a dedicated Go Cloud Run Job (`cmd/fx-publish`) and hourly Cloudflare Cron Worker (`resplit-fx-publish`), keeping GCS and Cloudflare Pages write credentials isolated from public reads.
-- **Static-first Cloudflare Worker gateway:** Serves `/health`, `/quote`, `/history`, `/coverage`, and `/cron/fx-canary` over precomputed static JSON (`s-maxage=3600, stale-while-revalidate=86400`) with explicit `exact`, `prior_day_fallback`, and `today_fallback` provenance.
-- **Bounded and observable by default:** Enforces streaming JSON size caps (`MAX_FX_JSON_BYTES`), bounded upstream timeouts, correlation IDs (`X-Request-Id` / `X-Resplit-Trace-Id`), allowlisted telemetry scrubbing, OpenTelemetry tracing/metrics in Go, and daily `13:00 UTC` canary checks.
+- **Compact R2 canonical data model (`compact-v2`):** Eliminates the legacy 1,471-file / 53 MB precomputed N x N matrix. Each daily publish writes 6 objects using a linearizable commit protocol: immutable `snapshots/YYYY-MM-DD.json` (~4 KB) and content-addressed immutable `archive-years/YYYY.<sha16>.json`, followed by an atomic ETag compare-and-swap (CAS) commit of `archive-manifest.json`, and finally derived aliases (`latest.json`, unversioned `archive-years/YYYY.json`, `meta.json`) with automatic self-heal on retry.
+- **Cryptographic integrity and immutability:** Every snapshot carries a deterministic canonical SHA-256 digest (`computeSnapshotSha256`) pinned in `archive-manifest.json` (`latestSha256`, `snapshotDigests`, `yearKeys`, `yearDigests`). Daily snapshots and content-addressed year bundles write with `onlyIf: { etagDoesNotMatch: '*' }` so committed history is immutable and split-brain-free.
+- **Multi-source reconciliation and bounded quarantine:** Authoritative `open.er-api.com` EUR rates are cross-checked against `frankfurter.app` (ECB, 96h freshness, >5% disagreement refuses). Bounded non-core anomaly quarantine carries forward up to 3 non-core >2x jumps on day 1 with a warning and escalates hard on consecutive day 2; protected core currencies refuse immediately.
+- **Edge-computed Worker gateway with isolate caching:** Serves `/health`, `/quote`, `/history`, `/coverage`, and `/cron/fx-canary` (`s-maxage=3600, stale-while-revalidate=86400`) over R2 `FX_ARCHIVE` (or compact HTTP custom domain) with bounded isolate RAM caching keyed by `yearDigests` and explicit `exact`, `prior_day_fallback`, and `today_fallback` provenance.
+- **Atomic multi-date backfill and zero-downtime migration:** `runCompactRangeBackfill` validates and inserts missing historical days (saved upstream or audited recovery dispositions) in one atomic CAS commit without moving `latest.json` backward. `scripts/fx-migrate-to-r2.mjs` migrates legacy Pages archives with 0-ULP bit-exact parity verification.
 
 ## Architecture
 
@@ -28,48 +28,51 @@ flowchart LR
   end
 
   subgraph WritePath["Write Path (Isolated Credentials)"]
+    CronPub["Cloudflare Cron Publisher (resplit-fx-publish-compact)"]
     GoPub["Go Quorum Publisher (cmd/fx-publish)"]
-    CronPub["Cloudflare Cron Publisher (resplit-fx-publish)"]
   end
 
-  subgraph Storage["Precomputed Static JSON"]
-    GCS["GCS + Cloud CDN (meta.json last)"]
-    Pages["Cloudflare Pages (~1,470 JSON files)"]
+  subgraph Storage["Compact Canonical Storage (Cloudflare R2: resplit-fx-archive)"]
+    Snaps["snapshots/YYYY-MM-DD.json (~4 KB/day, immutable)"]
+    Years["archive-years/YYYY.<sha16>.json (immutable) + YYYY.json alias"]
+    Latest["archive-manifest.json (ETag CAS commit) + latest.json (~4 KB)"]
   end
 
   subgraph ReadPath["Read Path (Public Edge)"]
-    Worker["Cloudflare Worker Gateway (resplit-fx)"]
+    Worker["Cloudflare Worker Gateway (resplit-fx-gateway)"]
     Canary["Daily Canary Cron (13:00 UTC)"]
   end
 
-  ER --> GoPub
-  ECB --> GoPub
   ER --> CronPub
   ECB --> CronPub
+  ER --> GoPub
+  ECB --> GoPub
 
-  GoPub -->|"2-of-N quorum, 0.5% tolerance"| GCS
-  CronPub -->|"Hourly 01-23 UTC, validated"| Pages
+  CronPub -->|"reconcile + quarantine + SHA-256 + ETag CAS"| Snaps
+  CronPub --> Years
+  CronPub --> Latest
+  GoPub -->|"2-of-N quorum, 0.5% tolerance"| Storage
 
-  Pages -->|"Static JSON, SWR 24h"| Worker
+  Storage -->|"R2 binding + isolate cache + edge to/from math"| Worker
   Canary -.->|"/cron/fx-canary"| Worker
 ```
 
 ### Components
 
-1. **Multi-source Go quorum and atomic publisher (`cmd/fx-publish/`, `internal/fx/`):**
-   - Fetches EUR-base rates from independent upstream providers (`sources.go`), filters stale or undated snapshots before quorum admission, and computes per-currency medians over agreeing clusters within `0.5%` (`quorum.go`).
-   - Pre-marshals all per-currency JSON artifacts before writing, commits `meta.json` strictly last, and returns `*fx.PartialPublishError` on mid-publish write failures (`publish.go`).
-2. **Cloudflare Cron static publisher (`worker/src/fx-publish/`, `wrangler.fx-publish.jsonc`):**
-   - Hourly Cloudflare Worker cron (`0 1-23 * * *` UTC) with an idempotency gate that reconciles daily snapshots, generates ~1,470 static JSON artifacts (`latest/{ccy}.json`, `history/30d/{ccy}.json`, `meta.json`, `archive-manifest.json`, `archive-years/{year}.json`), runs pre-publish validation, and uploads to Cloudflare Pages.
-   - Byte-for-byte parity tested against the local `currscript.js` generator (`tests/fx-publish.test.js`).
-   - Deployed as an isolated Worker (`resplit-fx-publish`) so Pages write credentials never live in the public read Worker.
-3. **Static-first Cloudflare Worker gateway (`worker/src/`, `wrangler.jsonc`):**
-   - Thin read layer serving canonical `/health`, `/quote`, `/history`, `/coverage`, and `/cron/fx-canary` endpoints over precomputed static JSON (`s-maxage=3600, stale-while-revalidate=86400`).
-   - Enforces streaming JSON size caps (`MAX_FX_JSON_BYTES`), bounded upstream fetch timeouts, prior-day/today fallback semantics, correlation IDs (`X-Request-Id` / `X-Resplit-Trace-Id`), and allowlisted telemetry scrubbing.
+1. **Canonical R2/HTTP store and digest chain (`worker/src/fx-store.mjs`):**
+   - Narrow `FxArchiveStore` interface with `createR2ArchiveStore`, `createHttpArchiveStore` (`compact` and transition `legacy` formats), bounded isolate RAM cache (`createCachedArchiveStore`), deterministic SHA-256 verification, and `createMemoryR2Bucket` for fast offline tests.
+2. **Compact daily publisher and atomic range backfill (`worker/src/fx-publish/`, `wrangler.fx-publish.jsonc`):**
+   - Hourly Cloudflare Worker cron (`0 1-23 * * *` UTC) with a 2-read idempotency gate, late-upstream waiting (`waiting_for_upstream`), bounded anomaly quarantine + day-2 escalation, pre-write validation, content-addressed immutable daily/year writes, single-point ETag CAS commit on `archive-manifest.json`, and post-commit alias self-heal.
+   - Zero Cloudflare Pages API write tokens required.
+3. **Edge-computed Cloudflare Worker gateway (`worker/src/`, `wrangler.jsonc`):**
+   - Serves `/health`, `/quote`, `/history`, `/coverage`, and `/cron/fx-canary` with bit-exact IEEE-754 cross-rate division (`scripts/lib/cross-rate.js`), streaming `MAX_FX_JSON_BYTES` caps, correlation IDs (`X-Request-Id` / `X-Resplit-Trace-Id`), and allowlisted telemetry scrubbing.
+4. **Multi-source Go quorum publisher (`cmd/fx-publish/`, `internal/fx/`):**
+   - Supports both compact EUR-base daily publishing (`PublishCompact`, 3 objects with SHA-256 digest) and legacy per-currency publishing (`PublishLatest`), 2-of-N quorum reconciliation (`QuorumTolerance = 0.005`), and `*fx.PartialPublishError` fault reporting.
 
 ## API Contract
 
 Full OpenAPI 3.1 contract: [openapi/openapi.yaml](openapi/openapi.yaml).
+Zero-downtime migration and fork retirement runbook: [MIGRATION.md](MIGRATION.md).
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -83,30 +86,37 @@ Full OpenAPI 3.1 contract: [openapi/openapi.yaml](openapi/openapi.yaml).
 
 | Path | Responsibility |
 | --- | --- |
-| `cmd/fx-publish/` | Cloud Run Job entrypoint for the Go quorum publisher |
-| `internal/fx/` | Provider adapters, 2-of-N quorum reconciliation, cross-rate math, atomic publishing, and fault injection tests |
-| `internal/httpx/`, `internal/obs/` | Shared HTTP correlation helpers and OpenTelemetry exporters |
-| `worker/src/fx-publish/` | Hourly Cloudflare Cron publisher, validation, and Pages uploader |
+| `worker/src/fx-store.mjs` | R2/HTTP `FxArchiveStore`, SHA-256 digest verification, ETag CAS, and isolate RAM cache |
+| `worker/src/fx-contract.mjs` | Canonical `/quote` and `/history` edge cross-rate engine |
+| `worker/src/fx-publish/` | Compact R2 daily publisher, reconciliation, anomaly quarantine, and atomic range backfill |
 | `worker/src/` | Public Cloudflare Worker gateway, diagnostics, canary, and telemetry guards |
+| `scripts/` | Legacy-to-R2 migrator (`fx-migrate-to-r2.mjs`), compact backfill CLI, and audited recovery builder |
+| `cmd/fx-publish/`, `internal/fx/` | Go 2-of-N quorum publisher (`PublishCompact` + `PublishLatest`) and fault tests |
 | `openapi/openapi.yaml` | Canonical OpenAPI 3.1 specification |
-| `tests/` | Node test suite covering byte-equal publish parity, rate gaps, stress, guards, and canary checks |
+| `tests/` | Offline Node test suite including 27,556-pair 0-ULP parity and 47-case oracle verification |
 
 ## Local Development and Verification
 
-### Go (quorum, cross-rate math, atomic publish fault injection)
+### Go (quorum, compact SHA-256 publish, cross-rate parity, fault injection)
 
 ```bash
 go vet ./...
 go test -race -count=1 ./...
 ```
 
-### Node.js (Cloudflare Workers, byte-equal publisher parity, rate gaps, stress and canary guards)
+### Node.js (Worker routes, R2 CAS publisher, 0-ULP parity, fault table)
 
 ```bash
 npm ci
 npm test
 ```
 
-## Lineage and License
+### Dry-Run Migration Check Against a Legacy Archive
 
-Released under the [MIT License](LICENSE). `country.json` retains ISO currency and country seed metadata originally released under CC0 1.0 Universal by `fawazahmed0/exchange-api`.
+```bash
+node scripts/fx-migrate-to-r2.mjs --legacy-base https://resplit-currency-api.pages.dev
+```
+
+## License
+
+Released under the [MIT License](LICENSE).

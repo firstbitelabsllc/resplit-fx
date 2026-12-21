@@ -2,10 +2,11 @@ openapi: 3.1.0
 info:
   title: Resplit FX API
   version: 2.0.0
-  summary: Static-first foreign-exchange rates and historical archive contract for Resplit.
+  summary: Compact R2 foreign-exchange rates and historical archive contract for Resplit.
   description: |
-    Public contract for the static-first FX read path served over precomputed
-    per-currency JSON artifacts with zero compute or secrets on the read path.
+    Public contract for the edge-computed FX read path served over compact
+    EUR-base daily snapshots stored in Cloudflare R2 with zero write secrets on
+    the read path.
   license:
     name: MIT
   contact:

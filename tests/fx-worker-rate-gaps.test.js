@@ -42,7 +42,7 @@ function createArchiveFetchStub(availableDates, rates) {
 
   return async input => {
     const url = String(input)
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return makeJsonResponse({
         earliestDate: availableDates[0] ?? null,
         latestDate: availableDates.at(-1) ?? null,
@@ -52,7 +52,7 @@ function createArchiveFetchStub(availableDates, rates) {
       })
     }
 
-    const match = url.match(/\/archive-years\/(\d{4})\.min\.json$/)
+    const match = url.match(/\/archive-years\/(\d{4})\.json$/)
     if (match) {
       return makeJsonResponse({
         year: match[1],
@@ -83,11 +83,11 @@ test('worker quote route for today reports a stale latest snapshot as prior_day_
 
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/latest/aed.json')) {
+    if (url.endsWith('/latest.json')) {
       return makeJsonResponse({
         date: '2026-11-18',
-        from: 'aed',
-        rates: { usd: 0.272295 },
+        base: 'eur',
+        rates: { eur: 1, aed: 4, usd: 4 * 0.272295 },
       })
     }
     throw new Error(`Unexpected URL: ${url}`)
@@ -119,11 +119,11 @@ test('worker quote route for today reports a same-day latest snapshot as exact w
 
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/latest/aed.json')) {
+    if (url.endsWith('/latest.json')) {
       return makeJsonResponse({
         date: '2026-11-19',
-        from: 'aed',
-        rates: { usd: 0.272295 },
+        base: 'eur',
+        rates: { eur: 1, aed: 4, usd: 4 * 0.272295 },
       })
     }
     throw new Error(`Unexpected URL: ${url}`)
@@ -155,14 +155,14 @@ test('worker quote route falling back to latest for a missing prior date reports
 
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return new Response('unavailable', { status: 500 })
     }
-    if (url.endsWith('/latest/aed.json')) {
+    if (url.endsWith('/latest.json')) {
       return makeJsonResponse({
         date: '2026-11-18',
-        from: 'aed',
-        rates: { usd: 0.272295 },
+        base: 'eur',
+        rates: { eur: 1, aed: 4, usd: 4 * 0.272295 },
       })
     }
     throw new Error(`Unexpected URL: ${url}`)
@@ -299,8 +299,7 @@ test('a supported same-currency pair still answers 1 when the archive manifest c
 // --- B8: normalizeRates and provider parsers must drop zero, negative, NaN, and non-numeric rates ---
 
 test('provider and package rate normalizers accept only positive finite numbers and whole numeric strings', async () => {
-  const { toLowerSorted: workerRates } = await import('../worker/src/fx-publish/build.mjs')
-  const { toLowerSorted: scriptRates } = require('../currscript.js')
+  const { canonicalizeRates } = await import('../worker/src/fx-store.mjs')
   const rates = {
     USD: '1.23',
     AED: 1.23,
@@ -323,9 +322,8 @@ test('provider and package rate normalizers accept only positive finite numbers 
   }
   const expected = { aed: 1.23, jpy: 1e-5, usd: 1.23 }
 
-  for (const [name, normalize] of Object.entries({ normalizeRates, workerRates, scriptRates })) {
-    assert.deepEqual(normalize(rates), expected, name)
-  }
+  assert.deepEqual(normalizeRates(rates), expected, 'normalizeRates')
+  assert.deepEqual(canonicalizeRates(normalizeRates(rates)), expected, 'canonicalizeRates')
 })
 
 test('normalizeRates drops zero, negative, NaN, infinite, and non-numeric provider rates', () => {

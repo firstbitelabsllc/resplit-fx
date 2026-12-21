@@ -1,22 +1,19 @@
 #!/usr/bin/env node
-// Rebuild missed FX days from saved upstream responses.
+// Atomic range backfill of missed FX days from saved upstream responses into a
+// local compact-v2 archive directory (ready for R2 upload).
 //
-//   node scripts/fx-backfill.mjs [--record-dir DIR] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
-//   node scripts/fx-backfill.mjs --publish --secrets-file FILE [...]
+//   node scripts/fx-backfill.mjs --archive-dir DIR [--record-dir DIR] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--write]
 //
-// Without --publish it builds and validates every day and writes nothing.
-// --publish refuses within 15 minutes of each daily publish cron, read from
-// wrangler.fx-publish.jsonc (the cron's own config).
+// Without `--write`, builds and validates every saved day and writes nothing.
 // The record holds <YYYY-MM-DD>/{er-api.json,frankfurter.json,fetched_at}.
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { readPublishCronSlots, runBackfill } from '../worker/src/fx-publish/backfill.mjs'
-import { createPagesClient } from '../worker/src/fx-publish/pages-upload.mjs'
+import { createMemoryR2Bucket, createR2ArchiveStore } from '../worker/src/fx-store.mjs'
+import { runCompactRangeBackfill } from '../worker/src/fx-publish/compact-publish.mjs'
 
-const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DAY_DIR = /^\d{4}-\d{2}-\d{2}$/
 
 export function readSavedDays(recordDir, { from = null, to = null } = {}) {
@@ -38,60 +35,104 @@ export function readSavedDays(recordDir, { from = null, to = null } = {}) {
         throw new Error(`${date}: fetched_at is not an ISO UTC timestamp`)
       }
       if (fetchedAt.slice(0, 10) < date) throw new Error(`${date}: fetched_at ${fetchedAt} is before the day it names`)
-      return { date, generatedAt, erApiText: read('er-api.json'), frankfurterText: read('frankfurter.json') }
+      return {
+        kind: 'saved_upstream',
+        date,
+        generatedAt,
+        erApiText: read('er-api.json'),
+        frankfurterText: read('frankfurter.json'),
+      }
     })
 }
 
-// KEY=VALUE lines, the format of the runbook's deploy secrets file. Values are
-// returned to the caller only; nothing here prints them.
-export function readSecretsFile(file) {
-  const values = {}
-  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const match = line.match(/^([A-Z0-9_]+)=(.*)$/)
-    if (match) values[match[1]] = match[2]
+function loadLocalCompactStore(archiveDir, { write = false } = {}) {
+  const initial = {}
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.name.endsWith('.json')) {
+        const rel = path.relative(archiveDir, full).split(path.sep).join('/')
+        initial[rel] = fs.readFileSync(full, 'utf8')
+      }
+    }
   }
-  return values
+  walk(archiveDir)
+
+  const bucket = createMemoryR2Bucket(initial)
+  const store = createR2ArchiveStore(bucket)
+  if (!write) return store
+
+  const persist = (key, text) => {
+    const dest = path.join(archiveDir, key)
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+    const tmp = `${dest}.tmp-${process.pid}`
+    fs.writeFileSync(tmp, text, 'utf8')
+    fs.renameSync(tmp, dest)
+  }
+
+  return {
+    ...store,
+    async putSnapshotImmutable(date, text, sha256) {
+      const res = await store.putSnapshotImmutable(date, text, sha256)
+      if (res.written) persist(res.key, text)
+      return res
+    },
+    async putYearImmutable(year, text, sha256) {
+      const res = await store.putYearImmutable(year, text, sha256)
+      if (res.written) persist(res.key, text)
+      return res
+    },
+    async putYear(year, text, sha256, opts) {
+      const res = await store.putYear(year, text, sha256, opts)
+      persist(res.key, text)
+      return res
+    },
+    async putLatest(text, sha256) {
+      const res = await store.putLatest(text, sha256)
+      persist(res.key, text)
+      return res
+    },
+    async putMeta(text, sha256) {
+      const res = await store.putMeta(text, sha256)
+      persist(res.key, text)
+      return res
+    },
+    async commitManifest(text, opts) {
+      const res = await store.commitManifest(text, opts)
+      persist(res.key, text)
+      return res
+    },
+  }
 }
 
 async function main() {
   const { values } = parseArgs({
     options: {
+      'archive-dir': { type: 'string' },
       'record-dir': { type: 'string', default: path.join(os.homedir(), '.local/share/resplit-fx-record') },
       from: { type: 'string' },
       to: { type: 'string' },
-      publish: { type: 'boolean', default: false },
-      'secrets-file': { type: 'string' },
-      'asset-base-url': { type: 'string', default: 'https://resplit-currency-api.pages.dev' },
-      'project-name': { type: 'string', default: 'resplit-currency-api' }
-    }
+      write: { type: 'boolean', default: false },
+    },
   })
+  if (!values['archive-dir']) {
+    throw new Error('--archive-dir is required (path to compact-v2 archive directory)')
+  }
   const days = readSavedDays(values['record-dir'], { from: values.from ?? null, to: values.to ?? null })
   if (days.length === 0) throw new Error(`No saved days in ${values['record-dir']}`)
 
-  let createPages = () => { throw new Error('dry run must not create a Pages client') }
-  if (values.publish) {
-    if (!values['secrets-file']) throw new Error('--publish needs --secrets-file (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_PAGES_API_TOKEN)')
-    const secrets = readSecretsFile(values['secrets-file'])
-    createPages = () => createPagesClient({
-      accountId: secrets.CLOUDFLARE_ACCOUNT_ID,
-      apiToken: secrets.CLOUDFLARE_PAGES_API_TOKEN,
-      projectName: values['project-name']
-    })
-  }
-
-  const results = await runBackfill({
+  const store = loadLocalCompactStore(path.resolve(values['archive-dir']), { write: values.write })
+  const result = await runCompactRangeBackfill({
     days,
-    publishSlots: readPublishCronSlots(fs.readFileSync(path.join(ROOT, 'wrangler.fx-publish.jsonc'), 'utf8')),
-    createPages,
-    assetBaseUrl: values['asset-base-url'],
-    countryJsonText: fs.readFileSync(path.join(ROOT, 'country.json'), 'utf8'),
-    skeletonPackage: JSON.parse(fs.readFileSync(path.join(ROOT, 'skeleton-package.json'), 'utf8')),
-    dryRun: !values.publish,
+    store,
+    dryRun: !values.write,
     capture: async ({ signal, error }) => console.error(`[FX_BACKFILL] ${signal}${error ? `: ${error.message}` : ''}`),
     log: (message) => console.error(`[FX_BACKFILL] ${message}`),
-    warn: (message) => console.error(`[FX_BACKFILL] warn: ${message}`)
+    warn: (message) => console.error(`[FX_BACKFILL] warn: ${message}`),
   })
-  for (const result of results) console.log(JSON.stringify(result))
+  console.log(JSON.stringify(result))
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

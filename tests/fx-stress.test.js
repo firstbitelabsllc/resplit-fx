@@ -74,10 +74,10 @@ test('fx-contract handles concurrent stale-date fallback and extreme cross-rate 
 
   const fetchImpl = async (url) => {
     const s = String(url)
-    if (s.endsWith('/archive-manifest.min.json')) {
+    if (s.endsWith('/archive-manifest.json')) {
       return Response.json(manifest)
     }
-    if (s.endsWith('/archive-years/2026.min.json')) {
+    if (s.endsWith('/archive-years/2026.json')) {
       return Response.json(year2026)
     }
     return new Response('not found', { status: 404 })

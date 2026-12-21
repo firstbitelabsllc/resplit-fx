@@ -1,37 +1,25 @@
-// Request and cron handlers for `resplit-fx-publish`. Kept apart from
-// entry.mjs (which needs wrangler's Text rule for country.json) so tests can
-// run the real handler through Sentry.withSentry.
+// Request and cron handlers for `resplit-fx-publish` (compact R2 architecture).
+// Runs hourly 01:00-23:00 UTC against `env.FX_ARCHIVE` (R2 bucket `resplit-fx-archive`).
+// No Cloudflare Pages API tokens, no 1,471-file blast, no 24x5s readback polling.
 import * as Sentry from '@sentry/cloudflare'
-import { toDateStringUTC } from './build.mjs'
-import { createPagesClient } from './pages-upload.mjs'
+import { createR2ArchiveStore } from '../fx-store.mjs'
 import {
-  hostStateSummary,
-  probePublishedHosts,
-  publishedDatesFromProbe,
-  publishedHosts,
-  runDailyPublish
-} from './publisher.mjs'
-import { createFetchJson } from './reconcile.mjs'
+  runCompactDailyPublish,
+  toDateStringUTC,
+} from './compact-publish.mjs'
 import {
   DAY_UNPUBLISHED_HOUR_UTC,
   UPSTREAM_OVERDUE_HOUR_UTC,
-  createPublishMonitoring
+  createPublishMonitoring,
 } from './monitoring.mjs'
 
-const DEFAULT_ASSET_BASE_URL = 'https://resplit-currency-api.pages.dev'
-
 export function createHandler({
-  countryJsonText,
-  skeletonPackage,
   fetchImpl = (...args) => fetch(...args),
+  createStore = (env) => createR2ArchiveStore(env.FX_ARCHIVE),
   sentrySdk = Sentry,
-  sleep,
   writeLine,
-  clock = () => new Date()
-}) {
-  // Isolate-scoped day+signal alarm state: prevents duplicate pages on repeated
-  // 12:00 / 23:00 runs once Sentry delivery is confirmed, while allowing retry
-  // when a previous delivery was unconfirmed.
+  clock = () => new Date(),
+} = {}) {
   const alarmStates = new Map()
 
   async function emitIdempotentAlarm({ monitoring, day, signal, error, context }) {
@@ -46,98 +34,53 @@ export function createHandler({
   }
 
   function publishFromEnv(env, { now, monitoring, telemetry }) {
-    return runDailyPublish({
+    return runCompactDailyPublish({
       now,
       fetchImpl,
-      assetBaseUrl: env.ASSET_BASE_URL || DEFAULT_ASSET_BASE_URL,
-      productionBranch: env.PAGES_PRODUCTION_BRANCH || 'main',
-      countryJsonText,
-      skeletonPackage,
+      store: createStore(env),
       dryRun: env.FX_PUBLISH_DRY_RUN === '1',
-      createPages: () => createPagesClient({
-        accountId: env.CLOUDFLARE_ACCOUNT_ID,
-        apiToken: env.CLOUDFLARE_PAGES_API_TOKEN,
-        projectName: env.PAGES_PROJECT_NAME || 'resplit-currency-api',
-        fetchImpl,
-        ...(sleep ? { sleep } : {})
-      }),
-      ...(sleep ? { sleep } : {}),
       telemetry,
       capture: monitoring.capture,
       log: (message) => monitoring.log('info', 'currency_publish_progress', { message }),
-      warn: (message) => monitoring.log('warn', 'currency_publish_warning', { message })
+      warn: (message) => monitoring.log('warn', 'currency_publish_warning', { message }),
     })
   }
 
   async function reconcileFinalDayAlarm({ env, monitoring, outcome, publishDate, scheduledHourUtc, telemetry, errorMessage }) {
-    const assetBaseUrl = env.ASSET_BASE_URL || DEFAULT_ASSET_BASE_URL
-    const { productionOrigin, pagesHost } = publishedHosts(assetBaseUrl)
-    const probe = await probePublishedHosts({
-      fetchJson: createFetchJson(fetchImpl),
-      productionOrigin,
-      pagesHost,
-      publishDate,
-      verifyQuote: true
-    })
-    const served = publishedDatesFromProbe(probe)
-    const states = hostStateSummary(probe)
-    telemetry.served = served
-    telemetry.hostStates = states
-
-    if (states.production === 'serving_today' && states.latest === 'serving_today' && states.dated === 'serving_today') {
-      return
+    const store = createStore(env)
+    let servedDate = null
+    try {
+      const manifestResult = await store.readManifest()
+      const manifest = manifestResult?.manifest ?? null
+      servedDate = manifest?.latestDate ?? null
+      if (servedDate === publishDate) {
+        const latest = await store.readLatest({ expectedSha256: manifest.latestSha256 ?? null })
+        if (latest?.date === publishDate && Number.isFinite(latest.rates?.usd) && latest.rates.usd > 0) {
+          telemetry.served = { production: publishDate }
+          return
+        }
+      }
+    } catch {
+      servedDate = null
     }
 
-    const hostDetail = `production=${states.production}(${served.production ?? 'none'}), latest=${states.latest}(${served.latest ?? 'none'}), dated=${states.dated}(${served.dated ?? 'none'})`
-    const context = {
-      workflow: 'daily_publish',
-      publish_date: publishDate,
-      scheduled_hour_utc: scheduledHourUtc,
-      outcome,
-      upstream_date: telemetry.upstreamDate ?? null,
-      served_production: served.production ?? null,
-      served_latest: served.latest ?? null,
-      served_dated: served.dated ?? null,
-      production_state: states.production,
-      latest_state: states.latest,
-      dated_state: states.dated
-    }
-
-    if (states.production === 'serving_today') {
-      await emitIdempotentAlarm({
-        monitoring,
-        day: publishDate,
-        signal: 'fx_readback_unconfirmed',
-        error: new Error(
-          `FX production quote for ${publishDate} is readable at ${formatUtcHour(DAY_UNPUBLISHED_HOUR_UTC)}, but alias readback is incomplete (${hostDetail})`
-        ),
-        context
-      })
-      return
-    }
-
-    if (outcome === 'published_unconfirmed') {
-      await emitIdempotentAlarm({
-        monitoring,
-        day: publishDate,
-        signal: 'fx_readback_unconfirmed',
-        error: new Error(
-          `FX publish for ${publishDate} was accepted by Pages but readback is still unconfirmed at ${formatUtcHour(DAY_UNPUBLISHED_HOUR_UTC)} (${hostDetail})`
-        ),
-        context
-      })
-      return
-    }
-
+    telemetry.served = { production: servedDate }
     const reasonSuffix = errorMessage ? `: ${errorMessage}` : ''
     await emitIdempotentAlarm({
       monitoring,
       day: publishDate,
       signal: 'fx_day_unpublished',
       error: new Error(
-        `FX rates for ${publishDate} were not published by ${formatUtcHour(DAY_UNPUBLISHED_HOUR_UTC)} (outcome=${outcome}${reasonSuffix}; ${hostDetail})`
+        `FX rates for ${publishDate} were not published to R2 by ${formatUtcHour(DAY_UNPUBLISHED_HOUR_UTC)} (outcome=${outcome}${reasonSuffix}; served=${servedDate ?? 'none'})`
       ),
-      context
+      context: {
+        workflow: 'daily_publish',
+        publish_date: publishDate,
+        scheduled_hour_utc: scheduledHourUtc,
+        outcome,
+        upstream_date: telemetry.upstreamDate ?? null,
+        served_production: servedDate,
+      },
     })
   }
 
@@ -150,7 +93,6 @@ export function createHandler({
       const dryRun = env.FX_PUBLISH_DRY_RUN === '1'
       const startedAt = Date.now()
       const telemetry = {}
-      // A dry run publishes nothing, so it must not tell the daily-publish monitor it did.
       const checkInId = monitoring.enabled && !dryRun ? monitoring.startCheckIn() : null
       let status = 'error'
       let outcome = 'failed'
@@ -176,8 +118,8 @@ export function createHandler({
                 publish_date: publishDate,
                 scheduled_hour_utc: scheduledHourUtc,
                 upstream_date: telemetry.upstreamDate ?? null,
-                served_production: telemetry.served?.production ?? null
-              }
+                served_production: telemetry.served?.production ?? null,
+              },
             })
           } else if (scheduledHourUtc === DAY_UNPUBLISHED_HOUR_UTC && outcome !== 'published' && outcome !== 'already_published') {
             await reconcileFinalDayAlarm({
@@ -187,7 +129,7 @@ export function createHandler({
               publishDate,
               scheduledHourUtc,
               telemetry,
-              errorMessage: null
+              errorMessage: null,
             })
           }
         }
@@ -201,7 +143,7 @@ export function createHandler({
             publishDate,
             scheduledHourUtc,
             telemetry,
-            errorMessage
+            errorMessage,
           })
         }
         throw error
@@ -217,14 +159,14 @@ export function createHandler({
             scheduledHourUtc,
             durationMs: Math.max(0, Date.now() - startedAt),
             telemetry,
-            error: errorMessage
+            error: errorMessage,
           })
         )
         if (checkInId) {
           await monitoring.finishCheckIn({
             checkInId,
             status,
-            duration: Number(((Date.now() - startedAt) / 1000).toFixed(3))
+            duration: Number(((Date.now() - startedAt) / 1000).toFixed(3)),
           })
         } else {
           await monitoring.flush()
@@ -232,8 +174,6 @@ export function createHandler({
       }
     },
 
-    // Manual recovery run for an authorized operator. Without the secret the
-    // route does not exist. Same idempotent path as the cron.
     async fetch(request, env) {
       const url = new URL(request.url)
       const secret = env.PUBLISH_TRIGGER_SECRET
@@ -272,12 +212,12 @@ export function createHandler({
             trigger: 'manual',
             durationMs: Math.max(0, Date.now() - startedAt),
             telemetry,
-            error: errorMessage
+            error: errorMessage,
           })
         )
         await monitoring.flush()
       }
-    }
+    },
   }
 }
 
@@ -287,7 +227,7 @@ function formatUtcHour(hour) {
 
 function outcomeLogLevel(outcome) {
   if (outcome === 'failed') return 'error'
-  if (outcome === 'waiting_for_upstream' || outcome === 'published_unconfirmed') return 'warn'
+  if (outcome === 'waiting_for_upstream') return 'warn'
   return 'info'
 }
 
@@ -299,7 +239,7 @@ function buildRunOutcomeFields({
   scheduledHourUtc,
   durationMs,
   telemetry,
-  error
+  error,
 }) {
   const served = telemetry?.served || null
   return {
@@ -314,12 +254,11 @@ function buildRunOutcomeFields({
     ...(telemetry?.upstreamNextUpdateUtc !== undefined ? { upstream_next_update_utc: telemetry.upstreamNextUpdateUtc } : {}),
     ...(telemetry?.upstreamAgeHours !== undefined ? { upstream_age_hours: telemetry.upstreamAgeHours } : {}),
     ...(telemetry?.secondaryDate !== undefined ? { secondary_date: telemetry.secondaryDate } : {}),
-    ...(telemetry?.fileCount !== undefined ? { file_count: telemetry.fileCount } : {}),
+    ...(telemetry?.fileCount !== undefined ? { object_count: telemetry.fileCount } : {}),
+    ...(telemetry?.totalBytes !== undefined ? { total_bytes: telemetry.totalBytes } : {}),
     ...(telemetry?.uploadedCount !== undefined ? { uploaded_count: telemetry.uploadedCount } : {}),
     ...(served?.production !== undefined ? { served_production: served.production } : {}),
-    ...(served?.latest !== undefined ? { served_latest: served.latest } : {}),
-    ...(served?.dated !== undefined ? { served_dated: served.dated } : {}),
-    ...(outcome === 'failed' && error ? { error } : {})
+    ...(outcome === 'failed' && error ? { error } : {}),
   }
 }
 
@@ -328,25 +267,24 @@ function notFound() {
 }
 
 function summarize(result) {
-  const { status, publishDate, upstreamDate, fileCount, uploadedCount, deployments } = result
+  const { status, publishDate, upstreamDate, objectCount, totalBytes, snapshotBytes, sha256 } = result
   return {
     status,
     publishDate,
     ...(upstreamDate !== undefined && upstreamDate !== null ? { upstreamDate } : {}),
-    ...(fileCount !== undefined ? { fileCount } : {}),
-    ...(uploadedCount !== undefined ? { uploadedCount } : {}),
-    ...(deployments ? { deployments: deployments.map(({ branch, id }) => ({ branch, id })) } : {})
+    ...(objectCount !== undefined ? { objectCount } : {}),
+    ...(totalBytes !== undefined ? { totalBytes } : {}),
+    ...(snapshotBytes !== undefined ? { snapshotBytes } : {}),
+    ...(sha256 ? { sha256 } : {}),
   }
 }
 
-// Compare SHA-256 digests in constant time, so neither length nor a matching
-// prefix of the bearer leaks through timing.
 async function secretMatches(provided, expected) {
   if (typeof provided !== 'string') return false
   const encoder = new TextEncoder()
   const [left, right] = await Promise.all([
     crypto.subtle.digest('SHA-256', encoder.encode(provided)),
-    crypto.subtle.digest('SHA-256', encoder.encode(expected))
+    crypto.subtle.digest('SHA-256', encoder.encode(expected)),
   ])
   const a = new Uint8Array(left)
   const b = new Uint8Array(right)

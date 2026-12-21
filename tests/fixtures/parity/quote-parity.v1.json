@@ -1,0 +1,697 @@
+{
+  "schema": "resplit.fx-rs.quote-parity.v1",
+  "generator": "services/fx-rs/parity/generate.mjs",
+  "oracle": "services/currency/worker/src/index.mjs handleRequest (fx-contract.mjs buildFxQuoteResponse)",
+  "latestDate": "2026-11-11",
+  "snapshots": [
+    {
+      "date": "2025-10-08",
+      "source": "services/currency/snapshot-archive/2025-10-08.json",
+      "gitBlob": "3149747780259b4bbb3fe60875aa50a57cae8c0a"
+    },
+    {
+      "date": "2025-10-09",
+      "source": "services/currency/snapshot-archive/2025-10-09.json",
+      "gitBlob": "bad1a9b7d00b9b219d9304b62db60f56a3747285"
+    },
+    {
+      "date": "2026-02-11",
+      "source": "services/currency/snapshot-archive/2026-02-11.json",
+      "gitBlob": "20689e3164d51e625c5c76d375f6a03e3d114f3f"
+    },
+    {
+      "date": "2026-02-12",
+      "source": "services/currency/snapshot-archive/2026-02-12.json",
+      "gitBlob": "5b22e7e0c457bdc354d2f439545f4dc0b1fe966c"
+    },
+    {
+      "date": "2026-05-09",
+      "source": "services/currency/snapshot-archive/2026-05-09.json",
+      "gitBlob": "1e8c38bc92959274ed617b504079484f5ca41663"
+    },
+    {
+      "date": "2026-05-10",
+      "source": "services/currency/snapshot-archive/2026-05-10.json",
+      "gitBlob": "492a316061f2f24f83ea3a8593a4ad7c4e95e622"
+    },
+    {
+      "date": "2026-05-11",
+      "source": "services/currency/snapshot-archive/2026-05-11.json",
+      "gitBlob": "5c61e529355dbf87a7443554c051ae343c0df475"
+    },
+    {
+      "date": "2026-05-12",
+      "source": "services/currency/snapshot-archive/2026-05-12.json",
+      "gitBlob": "c8aa319b512027ddeb4c965e0b34c3566d3c3546"
+    },
+    {
+      "date": "2026-10-11",
+      "source": "services/currency/snapshot-archive/2026-10-11.json",
+      "gitBlob": "139a64ae6f46c871c38b9a476f788575707a4435"
+    },
+    {
+      "date": "2026-10-12",
+      "source": "services/currency/snapshot-archive/2026-10-12.json",
+      "gitBlob": "39907db7f18b106c4c5621a5d47e5f1e074f1af7"
+    },
+    {
+      "date": "2026-10-14",
+      "source": "services/currency/snapshot-archive/2026-10-14.json",
+      "gitBlob": "92bcee8987e0f3430acadff124fa5d8bc63d5746"
+    },
+    {
+      "date": "2026-10-15",
+      "source": "services/currency/snapshot-archive/2026-10-15.json",
+      "gitBlob": "a2d402caeb8d2e71cb4dde652fb87a14d6e5f1f0"
+    },
+    {
+      "date": "2026-11-09",
+      "source": "services/currency/snapshot-archive/2026-11-09.json",
+      "gitBlob": "507228473be80b01dec8a75ddc5e3c75b2860a19"
+    },
+    {
+      "date": "2026-11-10",
+      "source": "services/currency/snapshot-archive/2026-11-10.json",
+      "gitBlob": "7907c0076ceef241b4edc91e8532dd578da7f70d"
+    },
+    {
+      "date": "2026-11-11",
+      "source": "services/currency/snapshot-archive/2026-11-11.json",
+      "gitBlob": "74d1ffffb941c1253946ce0e3955fd945003dd8d"
+    }
+  ],
+  "caseCount": 47,
+  "cases": [
+    {
+      "id": "same-usd",
+      "today": "2026-11-11",
+      "query": "from=USD&to=USD&date=2026-11-11",
+      "requestId": "parity-same-usd",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-same-usd",
+        "body": "{\"from\":\"USD\",\"to\":\"USD\",\"requestedDate\":\"2026-11-11\",\"resolvedDate\":\"2026-11-11\",\"rate\":1,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "same-unknown-code-rejected",
+      "today": "2026-11-11",
+      "query": "from=ZZZ&to=ZZZ&date=2026-11-11",
+      "requestId": "parity-same-unknown-code-rejected",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-same-unknown-code-rejected",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: ZZZ\",\"requestId\":\"parity-same-unknown-code-rejected\",\"traceId\":\"parity-same-unknown-code-rejected\"}"
+      }
+    },
+    {
+      "id": "same-mixed-case-future-date",
+      "today": "2026-11-11",
+      "query": "from=eur&to=EUR&date=2030-01-01",
+      "requestId": "parity-same-mixed-case-future-date",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-same-mixed-case-future-date",
+        "body": "{\"from\":\"EUR\",\"to\":\"EUR\",\"requestedDate\":\"2030-01-01\",\"resolvedDate\":\"2030-01-01\",\"rate\":1,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "today-usd-eur",
+      "today": "2026-11-11",
+      "query": "from=USD&to=EUR&date=2026-11-11",
+      "requestId": "parity-today-usd-eur",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-today-usd-eur",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2026-11-11\",\"resolvedDate\":\"2026-11-11\",\"rate\":0.8939194703705923,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "today-eur-usd",
+      "today": "2026-11-11",
+      "query": "from=EUR&to=USD&date=2026-11-11",
+      "requestId": "parity-today-eur-usd",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-today-eur-usd",
+        "body": "{\"from\":\"EUR\",\"to\":\"USD\",\"requestedDate\":\"2026-11-11\",\"resolvedDate\":\"2026-11-11\",\"rate\":1.118669,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "today-aed-usd",
+      "today": "2026-11-11",
+      "query": "from=AED&to=USD&date=2026-11-11",
+      "requestId": "parity-today-aed-usd",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-today-aed-usd",
+        "body": "{\"from\":\"AED\",\"to\":\"USD\",\"requestedDate\":\"2026-11-11\",\"resolvedDate\":\"2026-11-11\",\"rate\":0.272294071141627,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "today-irr-clf-exponent",
+      "today": "2026-11-11",
+      "query": "from=IRR&to=CLF&date=2026-11-11",
+      "requestId": "parity-today-irr-clf-exponent",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-today-irr-clf-exponent",
+        "body": "{\"from\":\"IRR\",\"to\":\"CLF\",\"requestedDate\":\"2026-11-11\",\"resolvedDate\":\"2026-11-11\",\"rate\":1.2866958581279308e-8,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "today-clf-irr-large",
+      "today": "2026-11-11",
+      "query": "from=CLF&to=IRR&date=2026-11-11",
+      "requestId": "parity-today-clf-irr-large",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-today-clf-irr-large",
+        "body": "{\"from\":\"CLF\",\"to\":\"IRR\",\"requestedDate\":\"2026-11-11\",\"resolvedDate\":\"2026-11-11\",\"rate\":77718444.0039267,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "archive-usd-jpy",
+      "today": "2026-11-11",
+      "query": "from=USD&to=JPY&date=2026-11-10",
+      "requestId": "parity-archive-usd-jpy",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-archive-usd-jpy",
+        "body": "{\"from\":\"USD\",\"to\":\"JPY\",\"requestedDate\":\"2026-11-10\",\"resolvedDate\":\"2026-11-10\",\"rate\":158.02238435005333,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "archive-jpy-usd-inverse",
+      "today": "2026-11-11",
+      "query": "from=JPY&to=USD&date=2026-11-10",
+      "requestId": "parity-archive-jpy-usd-inverse",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-archive-jpy-usd-inverse",
+        "body": "{\"from\":\"JPY\",\"to\":\"USD\",\"requestedDate\":\"2026-11-10\",\"resolvedDate\":\"2026-11-10\",\"rate\":0.006328217385865957,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "archive-eur-gbp-from-pivot",
+      "today": "2026-11-11",
+      "query": "from=EUR&to=GBP&date=2026-05-09",
+      "requestId": "parity-archive-eur-gbp-from-pivot",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-archive-eur-gbp-from-pivot",
+        "body": "{\"from\":\"EUR\",\"to\":\"GBP\",\"requestedDate\":\"2026-05-09\",\"resolvedDate\":\"2026-05-09\",\"rate\":0.864913,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "archive-gbp-eur-to-pivot",
+      "today": "2026-11-11",
+      "query": "from=GBP&to=EUR&date=2026-05-09",
+      "requestId": "parity-archive-gbp-eur-to-pivot",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-archive-gbp-eur-to-pivot",
+        "body": "{\"from\":\"GBP\",\"to\":\"EUR\",\"requestedDate\":\"2026-05-09\",\"resolvedDate\":\"2026-05-09\",\"rate\":1.1561856510423592,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "archive-irr-clf-exponent",
+      "today": "2026-11-11",
+      "query": "from=IRR&to=CLF&date=2026-11-10",
+      "requestId": "parity-archive-irr-clf-exponent",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-archive-irr-clf-exponent",
+        "body": "{\"from\":\"IRR\",\"to\":\"CLF\",\"requestedDate\":\"2026-11-10\",\"resolvedDate\":\"2026-11-10\",\"rate\":1.3046211962277185e-8,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "ves-absent-walks-back",
+      "today": "2026-11-11",
+      "query": "from=VES&to=USD&date=2026-05-10",
+      "requestId": "parity-ves-absent-walks-back",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-ves-absent-walks-back",
+        "body": "{\"from\":\"VES\",\"to\":\"USD\",\"requestedDate\":\"2026-05-10\",\"resolvedDate\":\"2026-05-09\",\"rate\":0.0019983103296459166,\"resolutionKind\":\"prior_day_fallback\",\"warning\":\"Using 2026-05-09 rate for 2026-05-10.\"}"
+      }
+    },
+    {
+      "id": "ves-absent-two-days",
+      "today": "2026-11-11",
+      "query": "from=USD&to=VES&date=2026-05-11",
+      "requestId": "parity-ves-absent-two-days",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-ves-absent-two-days",
+        "body": "{\"from\":\"USD\",\"to\":\"VES\",\"requestedDate\":\"2026-05-11\",\"resolvedDate\":\"2026-05-09\",\"rate\":500.422774763513,\"resolutionKind\":\"prior_day_fallback\",\"warning\":\"Using 2026-05-09 rate for 2026-05-11.\"}"
+      }
+    },
+    {
+      "id": "ves-present-exact",
+      "today": "2026-11-11",
+      "query": "from=VES&to=USD&date=2026-05-12",
+      "requestId": "parity-ves-present-exact",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-ves-present-exact",
+        "body": "{\"from\":\"VES\",\"to\":\"USD\",\"requestedDate\":\"2026-05-12\",\"resolvedDate\":\"2026-05-12\",\"rate\":0.001978919931365713,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "ssp-absent-walks-back",
+      "today": "2026-11-11",
+      "query": "from=SSP&to=USD&date=2026-02-12",
+      "requestId": "parity-ssp-absent-walks-back",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-ssp-absent-walks-back",
+        "body": "{\"from\":\"SSP\",\"to\":\"USD\",\"requestedDate\":\"2026-02-12\",\"resolvedDate\":\"2026-02-11\",\"rate\":0.00022004716939423802,\"resolutionKind\":\"prior_day_fallback\",\"warning\":\"Using 2026-02-11 rate for 2026-02-12.\"}"
+      }
+    },
+    {
+      "id": "archive-gap-2026-10-13",
+      "today": "2026-11-11",
+      "query": "from=AED&to=USD&date=2026-10-13",
+      "requestId": "parity-archive-gap-2026-10-13",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-archive-gap-2026-10-13",
+        "body": "{\"from\":\"AED\",\"to\":\"USD\",\"requestedDate\":\"2026-10-13\",\"resolvedDate\":\"2026-10-12\",\"rate\":0.2722942104664469,\"resolutionKind\":\"prior_day_fallback\",\"warning\":\"Using 2026-10-12 rate for 2026-10-13.\"}"
+      }
+    },
+    {
+      "id": "exotic-afn-djf",
+      "today": "2026-11-11",
+      "query": "from=AFN&to=DJF&date=2026-10-15",
+      "requestId": "parity-exotic-afn-djf",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-exotic-afn-djf",
+        "body": "{\"from\":\"AFN\",\"to\":\"DJF\",\"requestedDate\":\"2026-10-15\",\"resolvedDate\":\"2026-10-15\",\"rate\":2.732419242069432,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "exotic-kid-clf",
+      "today": "2026-11-11",
+      "query": "from=KID&to=CLF&date=2026-11-09",
+      "requestId": "parity-exotic-kid-clf",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-exotic-kid-clf",
+        "body": "{\"from\":\"KID\",\"to\":\"CLF\",\"requestedDate\":\"2026-11-09\",\"resolvedDate\":\"2026-11-09\",\"rate\":0.017001785575654065,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "exotic-myr-sgd",
+      "today": "2026-11-11",
+      "query": "from=MYR&to=SGD&date=2026-10-14",
+      "requestId": "parity-exotic-myr-sgd",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-exotic-myr-sgd",
+        "body": "{\"from\":\"MYR\",\"to\":\"SGD\",\"requestedDate\":\"2026-10-14\",\"resolvedDate\":\"2026-10-14\",\"rate\":0.3133791295796975,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "between-pinned-clusters",
+      "today": "2026-11-11",
+      "query": "from=USD&to=THB&date=2026-03-15",
+      "requestId": "parity-between-pinned-clusters",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-between-pinned-clusters",
+        "body": "{\"from\":\"USD\",\"to\":\"THB\",\"requestedDate\":\"2026-03-15\",\"resolvedDate\":\"2026-02-12\",\"rate\":31.030080808710064,\"resolutionKind\":\"prior_day_fallback\",\"warning\":\"Using 2026-02-12 rate for 2026-03-15.\"}"
+      }
+    },
+    {
+      "id": "before-archive-today-fallback",
+      "today": "2026-11-11",
+      "query": "from=USD&to=EUR&date=2025-10-01",
+      "requestId": "parity-before-archive-today-fallback",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-before-archive-today-fallback",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2025-10-01\",\"resolvedDate\":\"2026-11-11\",\"rate\":0.8939194703705923,\"resolutionKind\":\"today_fallback\",\"warning\":\"Using today’s rate (2026-11-11) because 2025-10-01 is unavailable.\"}"
+      }
+    },
+    {
+      "id": "code-absent-from-old-days-today-fallback",
+      "today": "2026-11-11",
+      "query": "from=KID&to=USD&date=2025-10-09",
+      "requestId": "parity-code-absent-from-old-days-today-fallback",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-code-absent-from-old-days-today-fallback",
+        "body": "{\"from\":\"KID\",\"to\":\"USD\",\"requestedDate\":\"2025-10-09\",\"resolvedDate\":\"2026-11-11\",\"rate\":0.6881093476466339,\"resolutionKind\":\"today_fallback\",\"warning\":\"Using today’s rate (2026-11-11) because 2025-10-09 is unavailable.\"}"
+      }
+    },
+    {
+      "id": "future-date-prior-day",
+      "today": "2026-11-11",
+      "query": "from=USD&to=EUR&date=2027-01-01",
+      "requestId": "parity-future-date-prior-day",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-future-date-prior-day",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2027-01-01\",\"resolvedDate\":\"2026-11-11\",\"rate\":0.8939194703705923,\"resolutionKind\":\"prior_day_fallback\",\"warning\":\"Using 2026-11-11 rate for 2027-01-01.\"}"
+      }
+    },
+    {
+      "id": "lowercase-codes",
+      "today": "2026-11-11",
+      "query": "from=usd&to=eur&date=2026-11-10",
+      "requestId": "parity-lowercase-codes",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-lowercase-codes",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2026-11-10\",\"resolvedDate\":\"2026-11-10\",\"rate\":0.8924467767053543,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "padded-codes",
+      "today": "2026-11-11",
+      "query": "from=%20usd%20&to=+gbp+&date=2026-11-10",
+      "requestId": "parity-padded-codes",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-padded-codes",
+        "body": "{\"from\":\"USD\",\"to\":\"GBP\",\"requestedDate\":\"2026-11-10\",\"resolvedDate\":\"2026-11-10\",\"rate\":0.7449601299402507,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "tab-padded-code",
+      "today": "2026-11-11",
+      "query": "from=%09jpy&to=krw&date=2026-10-12",
+      "requestId": "parity-tab-padded-code",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-tab-padded-code",
+        "body": "{\"from\":\"JPY\",\"to\":\"KRW\",\"requestedDate\":\"2026-10-12\",\"resolvedDate\":\"2026-10-12\",\"rate\":8.480328641169868,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "unicode-long-s-uppercases",
+      "today": "2026-11-11",
+      "query": "from=u%C5%BFd&to=eur&date=2026-11-10",
+      "requestId": "parity-unicode-long-s-uppercases",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-unicode-long-s-uppercases",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2026-11-10\",\"resolvedDate\":\"2026-11-10\",\"rate\":0.8924467767053543,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "unknown-code-old-era-only",
+      "today": "2026-11-11",
+      "query": "from=ADA&to=USD&date=2025-10-08",
+      "requestId": "parity-unknown-code-old-era-only",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-unknown-code-old-era-only",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: ADA\",\"requestId\":\"parity-unknown-code-old-era-only\",\"traceId\":\"parity-unknown-code-old-era-only\"}"
+      }
+    },
+    {
+      "id": "unknown-code-xyz",
+      "today": "2026-11-11",
+      "query": "from=USD&to=XYZ&date=2026-11-10",
+      "requestId": "parity-unknown-code-xyz",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-unknown-code-xyz",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: XYZ\",\"requestId\":\"parity-unknown-code-xyz\",\"traceId\":\"parity-unknown-code-xyz\"}"
+      }
+    },
+    {
+      "id": "unknown-code-today-path-first",
+      "today": "2026-11-11",
+      "query": "from=XYZ&to=USD&date=2026-11-11",
+      "requestId": "parity-unknown-code-today-path-first",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-unknown-code-today-path-first",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: XYZ\",\"requestId\":\"parity-unknown-code-today-path-first\",\"traceId\":\"parity-unknown-code-today-path-first\"}"
+      }
+    },
+    {
+      "id": "invalid-code-short",
+      "today": "2026-11-11",
+      "query": "from=US&to=EUR&date=2026-11-10",
+      "requestId": "parity-invalid-code-short",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-invalid-code-short",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: US\",\"requestId\":\"parity-invalid-code-short\",\"traceId\":\"parity-invalid-code-short\"}"
+      }
+    },
+    {
+      "id": "invalid-code-long",
+      "today": "2026-11-11",
+      "query": "from=usdx&to=EUR&date=2026-11-10",
+      "requestId": "parity-invalid-code-long",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-invalid-code-long",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: usdx\",\"requestId\":\"parity-invalid-code-long\",\"traceId\":\"parity-invalid-code-long\"}"
+      }
+    },
+    {
+      "id": "invalid-code-digits",
+      "today": "2026-11-11",
+      "query": "from=US1&to=EUR&date=2026-11-10",
+      "requestId": "parity-invalid-code-digits",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-invalid-code-digits",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: US1\",\"requestId\":\"parity-invalid-code-digits\",\"traceId\":\"parity-invalid-code-digits\"}"
+      }
+    },
+    {
+      "id": "invalid-code-json-escaping",
+      "today": "2026-11-11",
+      "query": "from=%22u%5Cs%0A%01%E2%80%A8&to=EUR&date=2026-11-10",
+      "requestId": "parity-invalid-code-json-escaping",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-invalid-code-json-escaping",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: \\\"u\\\\s\\n\\u0001 \",\"requestId\":\"parity-invalid-code-json-escaping\",\"traceId\":\"parity-invalid-code-json-escaping\"}"
+      }
+    },
+    {
+      "id": "invalid-date-feb-30",
+      "today": "2026-11-11",
+      "query": "from=USD&to=EUR&date=2026-02-30",
+      "requestId": "parity-invalid-date-feb-30",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-invalid-date-feb-30",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid date: 2026-02-30\",\"requestId\":\"parity-invalid-date-feb-30\",\"traceId\":\"parity-invalid-date-feb-30\"}"
+      }
+    },
+    {
+      "id": "invalid-date-compact",
+      "today": "2026-11-11",
+      "query": "from=USD&to=EUR&date=20261111",
+      "requestId": "parity-invalid-date-compact",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-invalid-date-compact",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid date: 20261111\",\"requestId\":\"parity-invalid-date-compact\",\"traceId\":\"parity-invalid-date-compact\"}"
+      }
+    },
+    {
+      "id": "invalid-date-checked-after-codes",
+      "today": "2026-11-11",
+      "query": "from=US&to=EUR&date=nope",
+      "requestId": "parity-invalid-date-checked-after-codes",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-invalid-date-checked-after-codes",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Invalid currency code: US\",\"requestId\":\"parity-invalid-date-checked-after-codes\",\"traceId\":\"parity-invalid-date-checked-after-codes\"}"
+      }
+    },
+    {
+      "id": "missing-date",
+      "today": "2026-11-11",
+      "query": "from=USD&to=EUR",
+      "requestId": "parity-missing-date",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-missing-date",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Expected from, to, and date query params\",\"requestId\":\"parity-missing-date\",\"traceId\":\"parity-missing-date\"}"
+      }
+    },
+    {
+      "id": "empty-from",
+      "today": "2026-11-11",
+      "query": "from=&to=EUR&date=2026-11-10",
+      "requestId": "parity-empty-from",
+      "expected": {
+        "status": 400,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-empty-from",
+        "body": "{\"error\":\"INVALID_QUERY\",\"message\":\"Expected from, to, and date query params\",\"requestId\":\"parity-empty-from\",\"traceId\":\"parity-empty-from\"}"
+      }
+    },
+    {
+      "id": "duplicate-param-first-wins",
+      "today": "2026-11-11",
+      "query": "from=USD&from=GBP&to=EUR&date=2026-11-10",
+      "requestId": "parity-duplicate-param-first-wins",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-duplicate-param-first-wins",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2026-11-10\",\"resolvedDate\":\"2026-11-10\",\"rate\":0.8924467767053543,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "today-after-latest-prior-day",
+      "today": "2026-11-12",
+      "query": "from=USD&to=EUR&date=2026-11-12",
+      "requestId": "parity-today-after-latest-prior-day",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-today-after-latest-prior-day",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2026-11-12\",\"resolvedDate\":\"2026-11-11\",\"rate\":0.8939194703705923,\"resolutionKind\":\"prior_day_fallback\",\"warning\":\"Using latest available rate (2026-11-11) for 2026-11-12.\"}"
+      }
+    },
+    {
+      "id": "yesterday-after-latest-exact",
+      "today": "2026-11-12",
+      "query": "from=USD&to=EUR&date=2026-11-11",
+      "requestId": "parity-yesterday-after-latest-exact",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-yesterday-after-latest-exact",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2026-11-11\",\"resolvedDate\":\"2026-11-11\",\"rate\":0.8939194703705923,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "clock-behind-latest-skips-latest",
+      "today": "2026-11-10",
+      "query": "from=USD&to=EUR&date=2026-11-10",
+      "requestId": "parity-clock-behind-latest-skips-latest",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-clock-behind-latest-skips-latest",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2026-11-10\",\"resolvedDate\":\"2026-11-10\",\"rate\":0.8924467767053543,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "clock-behind-latest-future-archive",
+      "today": "2026-11-10",
+      "query": "from=USD&to=EUR&date=2026-11-11",
+      "requestId": "parity-clock-behind-latest-future-archive",
+      "expected": {
+        "status": 200,
+        "cacheControl": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "contentType": "application/json",
+        "xRequestId": "parity-clock-behind-latest-future-archive",
+        "body": "{\"from\":\"USD\",\"to\":\"EUR\",\"requestedDate\":\"2026-11-11\",\"resolvedDate\":\"2026-11-11\",\"rate\":0.8939194703705923,\"resolutionKind\":\"exact\",\"warning\":null}"
+      }
+    },
+    {
+      "id": "clock-behind-before-archive-fails",
+      "today": "2026-11-10",
+      "query": "from=USD&to=EUR&date=2025-01-01",
+      "requestId": "parity-clock-behind-before-archive-fails",
+      "expected": {
+        "status": 502,
+        "cacheControl": "no-store",
+        "contentType": "application/json",
+        "xRequestId": "parity-clock-behind-before-archive-fails",
+        "body": "{\"error\":\"FX_QUOTE_FAILED\",\"message\":\"Latest quote unavailable for USD->EUR\",\"requestId\":\"parity-clock-behind-before-archive-fails\",\"traceId\":\"parity-clock-behind-before-archive-fails\"}"
+      }
+    }
+  ]
+}

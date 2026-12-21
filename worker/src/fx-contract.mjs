@@ -2,16 +2,21 @@ import {
   normalizeISODate,
   todayDateString,
 } from './date-utils.mjs'
+import {
+  createHttpArchiveStore,
+  DEFAULT_FX_FETCH_TIMEOUT_MS,
+  MAX_FX_JSON_BYTES,
+} from './fx-store.mjs'
 import crossRate from '../../scripts/lib/cross-rate.js'
 
 const { computeExactCrossRate } = crossRate
 
-const DEFAULT_ASSET_BASE_URL = 'https://resplit-currency-api.pages.dev'
+const DEFAULT_ASSET_BASE_URL = 'https://fx-archive.resplit.app'
+const DEFAULT_STORAGE_FORMAT = 'compact'
 const DAY_MS = 86_400_000
 
 export const MAX_FX_HISTORY_RANGE_DAYS = 366
-export const DEFAULT_FX_FETCH_TIMEOUT_MS = 10_000
-export const MAX_FX_JSON_BYTES = 10 * 1024 * 1024
+export { DEFAULT_FX_FETCH_TIMEOUT_MS, MAX_FX_JSON_BYTES }
 
 /**
  * @typedef {typeof fetch} FetchLike
@@ -23,17 +28,21 @@ export const MAX_FX_JSON_BYTES = 10 * 1024 * 1024
  *   base: string
  *   earliestDate: string | null
  *   latestDate: string | null
+ *   latestSha256?: string
  *   availableDates: string[]
  *   gapCount: number
  *   supportedCurrencies: string[]
+ *   yearDigests?: Record<string, string>
+ *   snapshotDigests?: Record<string, string>
  * }} ArchiveManifest
  */
 
 /**
  * @typedef {{
  *   date: string
- *   base: string
+ *   base?: string
  *   rates: Record<string, number>
+ *   sha256?: string
  * }} ArchiveSnapshot
  */
 
@@ -43,14 +52,6 @@ export const MAX_FX_JSON_BYTES = 10 * 1024 * 1024
  *   base: string
  *   snapshots: ArchiveSnapshot[]
  * }} ArchiveYear
- */
-
-/**
- * @typedef {{
- *   date: string
- *   from: string
- *   rates: Record<string, number>
- * }} LatestPayload
  */
 
 /**
@@ -103,6 +104,47 @@ export const MAX_FX_JSON_BYTES = 10 * 1024 * 1024
  * }} FxAbsentDate
  */
 
+function resolveStore({ store, baseUrl, fetchImpl, storageFormat }) {
+  if (store) return store
+  return createHttpArchiveStore({
+    baseUrl: baseUrl || DEFAULT_ASSET_BASE_URL,
+    fetchImpl,
+    format: storageFormat || DEFAULT_STORAGE_FORMAT,
+  })
+}
+
+async function loadManifestOrThrow(store) {
+  const result = await store.readManifest()
+  if (!result || !result.manifest) {
+    throw new Error('FX archive manifest unavailable')
+  }
+  return result.manifest
+}
+
+/**
+ * Fetch and validate the published FX archive manifest with the standard
+ * timeout and streaming byte cap (supports R2, HTTP compact, and HTTP legacy).
+ *
+ * @param {{
+ *   fetchImpl?: FetchLike
+ *   baseUrl?: string
+ *   store?: ReturnType<typeof createHttpArchiveStore> | null
+ *   storageFormat?: 'compact' | 'legacy'
+ * }} [options]
+ * @returns {Promise<ArchiveManifest>}
+ */
+export async function fetchArchiveManifest({
+  fetchImpl = fetch,
+  baseUrl = DEFAULT_ASSET_BASE_URL,
+  store = null,
+  storageFormat = DEFAULT_STORAGE_FORMAT,
+} = {}) {
+  const activeStore = resolveStore({ store, baseUrl, fetchImpl, storageFormat })
+  const manifest = await loadManifestOrThrow(activeStore)
+  assertValidManifest(manifest)
+  return /** @type {ArchiveManifest} */ (manifest)
+}
+
 /**
  * @param {{
  *   from: string
@@ -110,6 +152,8 @@ export const MAX_FX_JSON_BYTES = 10 * 1024 * 1024
  *   date: string
  *   fetchImpl?: FetchLike
  *   baseUrl?: string
+ *   store?: ReturnType<typeof createHttpArchiveStore> | null
+ *   storageFormat?: 'compact' | 'legacy'
  * }} options
  * @returns {Promise<FxQuoteResponse>}
  */
@@ -119,14 +163,17 @@ export async function buildFxQuoteResponse({
   date,
   fetchImpl = fetch,
   baseUrl = DEFAULT_ASSET_BASE_URL,
+  store = null,
+  storageFormat = DEFAULT_STORAGE_FORMAT,
 }) {
   const fromCode = normalizeCurrencyCode(from)
   const toCode = normalizeCurrencyCode(to)
   const requestedDate = normalizeDate(date)
   const todayDate = todayDateString()
+  const activeStore = resolveStore({ store, baseUrl, fetchImpl, storageFormat })
 
   if (fromCode === toCode) {
-    await assertSameCurrencySupported(fromCode, fetchImpl, baseUrl)
+    await assertSameCurrencySupported(fromCode, activeStore)
     return {
       from: fromCode,
       to: toCode,
@@ -138,30 +185,38 @@ export async function buildFxQuoteResponse({
     }
   }
 
+  /** @type {FxQuoteResponse | null} */
+  let staleLatestFallback = null
   if (requestedDate === todayDate) {
     const latestQuote = await fetchLatestQuoteResponse({
       from: fromCode,
       to: toCode,
       requestedDate,
-      fetchImpl,
-      baseUrl,
+      store: activeStore,
     })
     if (latestQuote) {
-      return latestQuote
+      // On R2 stores, archive-manifest.json is the atomic commit point; if latest.json
+      // trails today (e.g. mid-alias update), check manifest before returning a fallback.
+      if (latestQuote.resolutionKind === 'exact' || activeStore.kind !== 'r2') {
+        return latestQuote
+      }
+      staleLatestFallback = latestQuote
     }
   }
 
   /** @type {ArchiveManifest | null} */
   let manifest = null
   try {
-    manifest = await fetchJson(`${baseUrl}/archive-manifest.min.json`, fetchImpl)
+    manifest = await loadManifestOrThrow(activeStore)
   } catch (manifestError) {
+    if (staleLatestFallback) {
+      return staleLatestFallback
+    }
     const latestQuote = await fetchLatestQuoteResponse({
       from: fromCode,
       to: toCode,
       requestedDate,
-      fetchImpl,
-      baseUrl,
+      store: activeStore,
     })
     if (latestQuote) {
       return latestQuote
@@ -171,6 +226,10 @@ export async function buildFxQuoteResponse({
   assertValidManifest(manifest)
   assertManifestSupportsCurrencyCodes(manifest, fromCode, toCode)
 
+  if (staleLatestFallback && manifest.latestDate <= staleLatestFallback.resolvedDate) {
+    return staleLatestFallback
+  }
+
   /** @type {FxQuoteResponse | null} */
   let historicalQuote
   try {
@@ -179,16 +238,14 @@ export async function buildFxQuoteResponse({
       from: fromCode,
       to: toCode,
       requestedDate,
-      fetchImpl,
-      baseUrl,
+      store: activeStore,
     })
   } catch (historicalError) {
     const latestQuote = await fetchLatestQuoteResponse({
       from: fromCode,
       to: toCode,
       requestedDate,
-      fetchImpl,
-      baseUrl,
+      store: activeStore,
     })
     if (latestQuote) {
       return latestQuote
@@ -203,8 +260,7 @@ export async function buildFxQuoteResponse({
     from: fromCode,
     to: toCode,
     requestedDate,
-    fetchImpl,
-    baseUrl,
+    store: activeStore,
   })
   if (latestQuote) {
     return latestQuote
@@ -221,6 +277,8 @@ export async function buildFxQuoteResponse({
  *   end: string
  *   fetchImpl?: FetchLike
  *   baseUrl?: string
+ *   store?: ReturnType<typeof createHttpArchiveStore> | null
+ *   storageFormat?: 'compact' | 'legacy'
  * }} options
  * @returns {Promise<FxHistoryResponse>}
  */
@@ -231,6 +289,8 @@ export async function buildFxHistoryResponse({
   end,
   fetchImpl = fetch,
   baseUrl = DEFAULT_ASSET_BASE_URL,
+  store = null,
+  storageFormat = DEFAULT_STORAGE_FORMAT,
 }) {
   const fromCode = normalizeCurrencyCode(from)
   const toCode = normalizeCurrencyCode(to)
@@ -243,8 +303,10 @@ export async function buildFxHistoryResponse({
 
   assertHistoryRangeWithinLimit(normalizedStart, normalizedEnd)
 
+  const activeStore = resolveStore({ store, baseUrl, fetchImpl, storageFormat })
+
   if (fromCode === toCode) {
-    await assertSameCurrencySupported(fromCode, fetchImpl, baseUrl)
+    await assertSameCurrencySupported(fromCode, activeStore)
     const dates = enumerateDates(normalizedStart, normalizedEnd)
     return {
       from: fromCode,
@@ -267,7 +329,7 @@ export async function buildFxHistoryResponse({
     }
   }
 
-  const manifest = await fetchJson(`${baseUrl}/archive-manifest.min.json`, fetchImpl)
+  const manifest = await loadManifestOrThrow(activeStore)
   assertValidManifest(manifest)
   assertManifestSupportsCurrencyCodes(manifest, fromCode, toCode)
   const requestedDates = enumerateDates(normalizedStart, normalizedEnd)
@@ -277,7 +339,11 @@ export async function buildFxHistoryResponse({
   const years = [...new Set(availableDates.map(dateValue => dateValue.slice(0, 4)))]
   const yearPayloads = await Promise.all(
     years.map(async year => {
-      const payload = await fetchJson(`${baseUrl}/archive-years/${year}.min.json`, fetchImpl)
+      const payload = await activeStore.readYear(year, {
+        expectedSha256: manifest.yearDigests?.[year] ?? null,
+        objectKey: manifest.yearKeys?.[year] ?? null,
+        cacheTag: manifest.latestDate ?? null,
+      })
       assertValidYearPayload(payload, year)
       return payload
     })
@@ -298,8 +364,6 @@ export async function buildFxHistoryResponse({
     if (!snapshot) return []
     const rate = computeCrossRate(snapshot.rates, fromCode, toCode)
     if (!rate) {
-      // The archive has this date but not this pair. Name the absent codes so
-      // a present date never reads as full coverage; no rate is substituted.
       absentDates.push({ date: dateValue, currencies: findAbsentCurrencies(snapshot.rates, fromCode, toCode) })
       return []
     }
@@ -327,24 +391,12 @@ export async function buildFxHistoryResponse({
   }
 }
 
-/**
- * @param {{
- *   manifest: ArchiveManifest
- *   from: string
- *   to: string
- *   requestedDate: string
- *   fetchImpl: FetchLike
- *   baseUrl: string
- * }} options
- * @returns {Promise<FxQuoteResponse | null>}
- */
 async function fetchHistoricalQuoteResponse({
   manifest,
   from,
   to,
   requestedDate,
-  fetchImpl,
-  baseUrl,
+  store,
 }) {
   const candidateDates = [...manifest.availableDates]
     .filter(dateValue => dateValue <= requestedDate)
@@ -358,7 +410,11 @@ async function fetchHistoricalQuoteResponse({
     let snapshotsByDate = yearSnapshotCache.get(year)
     if (!snapshotsByDate) {
       /** @type {ArchiveYear} */
-      const yearPayload = await fetchJson(`${baseUrl}/archive-years/${year}.min.json`, fetchImpl)
+      const yearPayload = await store.readYear(year, {
+        expectedSha256: manifest.yearDigests?.[year] ?? null,
+        objectKey: manifest.yearKeys?.[year] ?? null,
+        cacheTag: manifest.latestDate ?? null,
+      })
       assertValidYearPayload(yearPayload, year)
       snapshotsByDate = new Map(
         yearPayload.snapshots.map(snapshot => [snapshot.date, snapshot])
@@ -391,26 +447,52 @@ async function fetchHistoricalQuoteResponse({
   return null
 }
 
-/**
- * @param {{
- *   from: string
- *   to: string
- *   requestedDate: string
- *   fetchImpl: FetchLike
- *   baseUrl: string
- * }} options
- * @returns {Promise<FxQuoteResponse | null>}
- */
 async function fetchLatestQuoteResponse({
   from,
   to,
   requestedDate,
-  fetchImpl,
-  baseUrl,
+  store,
 }) {
   try {
-    /** @type {LatestPayload} */
-    const latestPayload = await fetchJson(`${baseUrl}/latest/${from.toLowerCase()}.json`, fetchImpl)
+    const todayDate = todayDateString()
+
+    if (store.format === 'compact') {
+      const latestPayload = await store.readLatest()
+      if (
+        !latestPayload ||
+        typeof latestPayload !== 'object' ||
+        String(latestPayload.base || '').toLowerCase() !== 'eur' ||
+        !latestPayload.rates ||
+        typeof latestPayload.rates !== 'object'
+      ) {
+        return null
+      }
+      const resolvedDate = normalizeDate(latestPayload.date)
+      if (resolvedDate > todayDate) {
+        return null
+      }
+      const latestRate = computeCrossRate(latestPayload.rates, from, to)
+      if (typeof latestRate !== 'number' || !Number.isFinite(latestRate) || latestRate <= 0) {
+        return null
+      }
+      const resolutionKind =
+        resolvedDate === requestedDate
+          ? 'exact'
+          : requestedDate === todayDate
+            ? 'prior_day_fallback'
+            : 'today_fallback'
+      return {
+        from,
+        to,
+        requestedDate,
+        resolvedDate,
+        rate: latestRate,
+        resolutionKind,
+        warning: buildLatestWarning(requestedDate, resolvedDate, resolutionKind),
+      }
+    }
+
+    const latestPayload = await store.readLatestForCurrency(from)
     const latestRate = latestPayload.rates[to.toLowerCase()]
     if (typeof latestRate !== 'number' || !Number.isFinite(latestRate) || latestRate <= 0) {
       return null
@@ -418,7 +500,6 @@ async function fetchLatestQuoteResponse({
 
     const latestFrom = normalizeCurrencyCode(latestPayload.from)
     const resolvedDate = normalizeDate(latestPayload.date)
-    const todayDate = todayDateString()
     if (latestFrom !== from || resolvedDate > todayDate) {
       return null
     }
@@ -444,82 +525,6 @@ async function fetchLatestQuoteResponse({
   }
 }
 
-/**
- * @template T
- * @param {string} url
- * @param {FetchLike} fetchImpl
- * @param {{ timeoutMs?: number, maxBytes?: number }} [options]
- * @returns {Promise<T>}
- */
-async function fetchJson(
-  url,
-  fetchImpl,
-  { timeoutMs = DEFAULT_FX_FETCH_TIMEOUT_MS, maxBytes = MAX_FX_JSON_BYTES } = {}
-) {
-  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
-    ? timeoutMs
-    : DEFAULT_FX_FETCH_TIMEOUT_MS
-  const response = await fetchImpl(url, {
-    method: 'GET',
-    cache: 'no-store',
-    signal: AbortSignal.timeout(effectiveTimeoutMs),
-  })
-
-  if (!response.ok) {
-    throw new Error(`Fetch failed: ${response.status} ${url}`)
-  }
-
-  const contentLength = response.headers?.get?.('content-length')
-  if (contentLength !== null && contentLength !== undefined && contentLength !== '') {
-    const declaredBytes = Number(contentLength)
-    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
-      throw new Error(`Fetch payload too large: ${declaredBytes} bytes > ${maxBytes} (${url})`)
-    }
-  }
-
-  let parsed
-  if (response.body && typeof response.body.getReader === 'function') {
-    const reader = response.body.getReader()
-    const chunks = []
-    let total = 0
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const chunk = value instanceof Uint8Array
-          ? value
-          : new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength)
-        total += chunk.byteLength
-        if (total > maxBytes) {
-          try {
-            await reader.cancel('fx_payload_too_large')
-          } catch {
-            // Best-effort transport cancellation; still reject deterministically.
-          }
-          throw new Error(`Fetch payload too large: ${total} bytes > ${maxBytes} (${url})`)
-        }
-        chunks.push(chunk)
-      }
-    } finally {
-      reader.releaseLock()
-    }
-    const bytes = new Uint8Array(total)
-    let offset = 0
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset)
-      offset += chunk.byteLength
-    }
-    parsed = JSON.parse(new TextDecoder().decode(bytes))
-  } else {
-    parsed = await response.json()
-  }
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error(`Malformed JSON object from ${url}`)
-  }
-
-  return /** @type {T} */ (parsed)
-}
-
 function assertValidManifest(manifest) {
   if (
     !manifest ||
@@ -537,22 +542,10 @@ function assertValidYearPayload(payload, year) {
   }
 }
 
-/**
- * @param {Record<string, number>} rates
- * @param {string} from
- * @param {string} to
- * @returns {number | null}
- */
 function computeCrossRate(rates, from, to) {
   return computeExactCrossRate(rates, from, to)
 }
 
-/**
- * @param {Record<string, number>} rates
- * @param {string} from
- * @param {string} to
- * @returns {string[]}
- */
 function findAbsentCurrencies(rates, from, to) {
   return [from, to].filter(code => {
     if (code === 'EUR') return false
@@ -561,11 +554,6 @@ function findAbsentCurrencies(rates, from, to) {
   })
 }
 
-/**
- * @param {string} start
- * @param {string} end
- * @returns {string[]}
- */
 function enumerateDates(start, end) {
   const dates = []
   let cursor = new Date(`${start}T00:00:00Z`)
@@ -579,10 +567,6 @@ function enumerateDates(start, end) {
   return dates
 }
 
-/**
- * @param {string} start
- * @param {string} end
- */
 function assertHistoryRangeWithinLimit(start, end) {
   const inclusiveDays = (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / DAY_MS + 1
   if (inclusiveDays > MAX_FX_HISTORY_RANGE_DAYS) {
@@ -590,10 +574,6 @@ function assertHistoryRangeWithinLimit(start, end) {
   }
 }
 
-/**
- * @param {string} value
- * @returns {string}
- */
 function normalizeCurrencyCode(value) {
   const normalized = value.trim().toUpperCase()
   if (!/^[A-Z]{3}$/.test(normalized)) {
@@ -602,19 +582,12 @@ function normalizeCurrencyCode(value) {
   return normalized
 }
 
-/**
- * @param {string} code
- * @param {FetchLike} fetchImpl
- * @param {string} baseUrl
- */
-async function assertSameCurrencySupported(code, fetchImpl, baseUrl) {
+async function assertSameCurrencySupported(code, store) {
   if (code === 'USD') return
 
-  // A same-currency rate is 1 whatever the archive holds, so an archive outage or a malformed manifest must not
-  // fail a supported pair. Only a manifest that was read and does not list the code rejects it.
   let manifest
   try {
-    manifest = await fetchJson(`${baseUrl}/archive-manifest.min.json`, fetchImpl)
+    manifest = await loadManifestOrThrow(store)
   } catch {
     return
   }
@@ -628,10 +601,6 @@ async function assertSameCurrencySupported(code, fetchImpl, baseUrl) {
   assertManifestSupportsCurrencyCodes(manifest, code)
 }
 
-/**
- * @param {ArchiveManifest} manifest
- * @param {...string} codes
- */
 function assertManifestSupportsCurrencyCodes(manifest, ...codes) {
   if (
     !Array.isArray(manifest.supportedCurrencies) ||
@@ -650,20 +619,10 @@ function assertManifestSupportsCurrencyCodes(manifest, ...codes) {
   }
 }
 
-/**
- * @param {string} value
- * @returns {string}
- */
 function normalizeDate(value) {
   return normalizeISODate(value)
 }
 
-/**
- * @param {string} requestedDate
- * @param {string} resolvedDate
- * @param {FxQuoteResponse['resolutionKind']} resolutionKind
- * @returns {string | null}
- */
 function buildLatestWarning(requestedDate, resolvedDate, resolutionKind) {
   switch (resolutionKind) {
   case 'exact':
@@ -675,10 +634,6 @@ function buildLatestWarning(requestedDate, resolvedDate, resolutionKind) {
   }
 }
 
-/**
- * @param {string[]} availableDates
- * @returns {number}
- */
 function computeRangeGapCount(availableDates) {
   const sortedDates = [...availableDates].sort((lhs, rhs) => lhs.localeCompare(rhs))
   let gapCount = 0
