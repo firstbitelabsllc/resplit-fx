@@ -11,69 +11,56 @@ function makeRates(overrides = {}) {
   return { ...rates, ...overrides }
 }
 
-test('pages-upload: attaches AbortSignal.timeout and maps timeout errors to closed TIMEOUT reason', async () => {
-  const { createPagesClient, PAGES_ERROR_REASONS, PAGES_OPERATIONS } = await import(
-    '../worker/src/fx-publish/pages-upload.mjs'
-  )
-  const signals = []
-  const sleeps = []
-  const client = createPagesClient({
-    accountId: 'acct-test',
-    apiToken: 'tok-secret-never-leak',
-    projectName: 'resplit-currency-api',
-    requestTimeoutMs: 250,
-    sleep: async (ms) => { sleeps.push(ms) },
-    fetchImpl: async (_url, init) => {
-      signals.push(init.signal)
-      throw new DOMException('request timed out tok-secret-never-leak', 'TimeoutError')
-    },
-  })
+test('fx-store: R2 putSnapshotImmutable is idempotent for identical content and refuses conflicting overwrites', async () => {
+  const {
+    ImmutableSnapshotConflictError,
+    ManifestConflictError,
+    DigestMismatchError,
+    computeSnapshotSha256,
+    createMemoryR2Bucket,
+    createR2ArchiveStore,
+  } = await import('../worker/src/fx-store.mjs')
 
+  const bucket = createMemoryR2Bucket()
+  const store = createR2ArchiveStore(bucket)
+  const rates = { eur: 1, usd: 1.08 }
+  const sha = await computeSnapshotSha256({ date: '2026-12-21', base: 'eur', rates })
+  const body = JSON.stringify({ schemaVersion: 2, date: '2026-12-21', base: 'eur', rates, sha256: sha })
+
+  const first = await store.putSnapshotImmutable('2026-12-21', body, sha)
+  assert.equal(first.written, true)
+
+  // Exact same digest is strictly idempotent.
+  const retry = await store.putSnapshotImmutable('2026-12-21', body, sha)
+  assert.equal(retry.written, false)
+  assert.equal(retry.existing, true)
+
+  // Different rates for the same date MUST fail closed with ImmutableSnapshotConflictError.
+  const alteredRates = { eur: 1, usd: 1.09 }
+  const alteredSha = await computeSnapshotSha256({ date: '2026-12-21', base: 'eur', rates: alteredRates })
   await assert.rejects(
-    () => client.listDeployments(),
-    (error) => {
-      assert.equal(error.name, 'PagesApiError')
-      assert.equal(error.operation, PAGES_OPERATIONS.LIST_DEPLOYMENTS)
-      assert.equal(error.reason, PAGES_ERROR_REASONS.TIMEOUT)
-      assert.ok(!error.message.includes('tok-secret-never-leak'))
-      return true
-    },
+    () => store.putSnapshotImmutable('2026-12-21', JSON.stringify({ date: '2026-12-21', base: 'eur', rates: alteredRates, sha256: alteredSha }), alteredSha),
+    (err) => err instanceof ImmutableSnapshotConflictError && err.code === 'IMMUTABLE_SNAPSHOT_CONFLICT'
   )
-  assert.equal(signals.length, 3)
-  assert.ok(signals.every((sig) => sig instanceof AbortSignal))
-  // Only sleeps between attempts (2 sleeps for 3 attempts, none after the final failure).
-  assert.deepEqual(sleeps, [1000, 2000])
-})
 
-test('pages-upload: createDeployment is non-retryable on 5xx and timeout to prevent orphan deployments', async () => {
-  const { createPagesClient, PAGES_ERROR_REASONS, PAGES_OPERATIONS } = await import(
-    '../worker/src/fx-publish/pages-upload.mjs'
-  )
-  let calls = 0
-  let sleeps = 0
-  const client = createPagesClient({
-    accountId: 'acct-test',
-    apiToken: 'tok',
-    projectName: 'resplit-currency-api',
-    requestTimeoutMs: 250,
-    sleep: async () => { sleeps += 1 },
-    fetchImpl: async () => {
-      calls += 1
-      return new Response(JSON.stringify({ success: false, errors: [{ code: 10000 }] }), { status: 502 })
-    },
-  })
-
+  // ETag CAS on manifest commit rejects concurrent writers.
+  const committed = await store.commitManifest(JSON.stringify({ latestDate: '2026-12-21', availableDates: ['2026-12-21'], supportedCurrencies: ['eur', 'usd'] }), { expectedEtag: null })
+  assert.ok(committed.etag)
   await assert.rejects(
-    () => client.createDeployment({ manifest: { '/index.json': 'abc' }, branch: 'main' }),
-    (error) => {
-      assert.equal(error.operation, PAGES_OPERATIONS.CREATE_DEPLOYMENT)
-      assert.equal(error.reason, PAGES_ERROR_REASONS.HTTP_ERROR)
-      assert.equal(error.status, 502)
-      return true
-    },
+    () => store.commitManifest(JSON.stringify({ latestDate: '2026-12-22', availableDates: ['2026-12-21', '2026-12-22'], supportedCurrencies: ['eur', 'usd'] }), { expectedEtag: 'stale-etag' }),
+    (err) => err instanceof ManifestConflictError && err.code === 'MANIFEST_CONFLICT'
   )
-  assert.equal(calls, 1)
-  assert.equal(sleeps, 0)
+
+  // Tampered snapshot digest fails closed on read.
+  bucket.objects.set('latest.json', {
+    text: JSON.stringify({ schemaVersion: 2, date: '2026-12-21', base: 'eur', rates: { eur: 1, usd: 9.99 }, sha256: sha }),
+    etag: 'tampered',
+    size: 120,
+  })
+  await assert.rejects(
+    () => store.readLatest(),
+    (err) => err instanceof DigestMismatchError && err.code === 'DIGEST_MISMATCH'
+  )
 })
 
 test('reconcile: createFetchJson applies default timeout and labels TimeoutError as FETCH_TIMEOUT', async () => {
@@ -199,7 +186,7 @@ test('fx-diagnostics & fx-canary: missing archiveLatestDate or empty pairs/dates
     anchorDate: '2026-11-10',
     baseUrl: 'https://assets.example',
     fetchImpl: async (url) => {
-      if (String(url).endsWith('/archive-manifest.min.json')) {
+      if (String(url).endsWith('/archive-manifest.json')) {
         return Response.json({
           earliestDate: '2026-11-10',
           latestDate: null,
@@ -208,7 +195,7 @@ test('fx-diagnostics & fx-canary: missing archiveLatestDate or empty pairs/dates
           supportedCurrencies: ['eur', 'usd'],
         })
       }
-      if (String(url).endsWith('/archive-years/2026.min.json')) {
+      if (String(url).endsWith('/archive-years/2026.json')) {
         return Response.json({
           year: '2026',
           base: 'eur',

@@ -1,12 +1,10 @@
 // Upstream fetch and reconciliation for the Cloudflare daily FX publisher.
-// Mirrors currscript.js fetchReconciledRates, buildTrustedCurrencyBaseline and
-// resolveArchiveDateForPublish, reusing scripts/lib/sources.js and
-// scripts/lib/snapshot-coverage.js directly. The exact-date archive fallback
-// (CURRENCY_API_ALLOW_ARCHIVE_FALLBACK) is not offered: the scheduled
-// workflow never enabled it, so a failed primary fetch publishes nothing.
+// Reuses scripts/lib/sources.js and scripts/lib/snapshot-coverage.js directly.
+// A failed primary fetch publishes nothing (no silent archive fallback).
 import sources from '../../../scripts/lib/sources.js'
 import snapshotCoverage from '../../../scripts/lib/snapshot-coverage.js'
-import { toLowerSorted } from './build.mjs'
+
+const toLowerSorted = sources.normalizeRates
 
 const {
   ER_API_URL,

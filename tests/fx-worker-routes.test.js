@@ -103,7 +103,7 @@ function createArchiveFetchStub(availableDates, rates = { eur: 1, usd: 1.2, aed:
 
   return async input => {
     const url = String(input)
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return makeJsonResponse({
         earliestDate: availableDates[0] ?? null,
         latestDate: availableDates.at(-1) ?? null,
@@ -113,7 +113,7 @@ function createArchiveFetchStub(availableDates, rates = { eur: 1, usd: 1.2, aed:
       })
     }
 
-    const match = url.match(/\/archive-years\/(\d{4})\.min\.json$/)
+    const match = url.match(/\/archive-years\/(\d{4})\.json$/)
     if (match) {
       return makeJsonResponse({
         year: match[1],
@@ -338,7 +338,7 @@ test('worker quote route rejects a manifest-unsupported currency as an invalid q
 
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return makeJsonResponse({
         earliestDate: '2026-02-20',
         latestDate: '2026-03-16',
@@ -371,14 +371,14 @@ test('worker quote route returns cache headers and stable request id', async () 
   const { handleRequest } = await import('../worker/src/index.mjs')
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/latest/aed.json')) {
+    if (url.endsWith('/latest.json')) {
       return makeJsonResponse({
         date: '2026-02-23',
-        from: 'aed',
-        rates: { usd: 0.272295 },
+        base: 'eur',
+        rates: { eur: 1, aed: 4, usd: 4 * 0.272295 },
       })
     }
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return new Response('missing', { status: 500 })
     }
     throw new Error(`Unexpected URL: ${url}`)
@@ -416,7 +416,7 @@ test('worker quote route emits correlated telemetry when a year outage recovers 
   await withCapturedConsole('warn', async lines => {
     await withStubbedFetch(async input => {
       const url = String(input)
-      if (url.endsWith('/archive-manifest.min.json')) {
+      if (url.endsWith('/archive-manifest.json')) {
         return makeJsonResponse({
           earliestDate: '2026-02-20',
           latestDate: '2026-03-16',
@@ -425,14 +425,14 @@ test('worker quote route emits correlated telemetry when a year outage recovers 
           supportedCurrencies: ['aed', 'eur', 'usd'],
         })
       }
-      if (url.endsWith('/archive-years/2026.min.json')) {
+      if (url.endsWith('/archive-years/2026.json')) {
         return new Response('archive down', { status: 503 })
       }
-      if (url.endsWith('/latest/aed.json')) {
+      if (url.endsWith('/latest.json')) {
         return makeJsonResponse({
           date: '2026-03-16',
-          from: 'aed',
-          rates: { usd: 0.272295 },
+          base: 'eur',
+          rates: { eur: 1, aed: 4, usd: 4 * 0.272295 },
         })
       }
       throw new Error(`Unexpected URL: ${url}`)
@@ -558,7 +558,7 @@ test('worker history route rejects a manifest-unsupported currency as an invalid
 
   await withStubbedFetch(async input => {
     const url = String(input)
-    if (url.endsWith('/archive-manifest.min.json')) {
+    if (url.endsWith('/archive-manifest.json')) {
       return makeJsonResponse({
         earliestDate: '2026-02-20',
         latestDate: '2026-03-16',

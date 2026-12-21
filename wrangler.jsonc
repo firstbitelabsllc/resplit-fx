@@ -1,3 +1,6 @@
+// Public FX read gateway Worker (`resplit-fx`).
+// Reads compact EUR-base daily snapshots directly from R2 (`FX_ARCHIVE`) and
+// computes deterministic IEEE-754 cross-rates at the edge. Zero write secrets.
 {
   "name": "resplit-fx",
   "main": "worker/src/worker-entry.mjs",
@@ -12,8 +15,15 @@
   "version_metadata": {
     "binding": "CF_VERSION_METADATA"
   },
+  "r2_buckets": [
+    {
+      "binding": "FX_ARCHIVE",
+      "bucket_name": "resplit-fx-archive"
+    }
+  ],
   "vars": {
-    "ASSET_BASE_URL": "https://resplit-currency-api.pages.dev",
+    "ASSET_BASE_URL": "https://fx-archive.resplit.app",
+    "FX_STORAGE_FORMAT": "compact",
     "SENTRY_ENVIRONMENT": "production",
     "SENTRY_TRACES_RATE": "0.05"
   }

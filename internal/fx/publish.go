@@ -2,6 +2,8 @@ package fx
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +41,182 @@ const (
 	// MetaObjectPath is the completion manifest written strictly last after every
 	// per-currency artifact under latest/ has been uploaded.
 	MetaObjectPath = "meta.json"
+
+	// CompactLatestObjectPath is the single EUR-base latest snapshot (~4 KB)
+	// used by the off-the-fork compact architecture.
+	CompactLatestObjectPath = "latest.json"
+
+	// CompactSchemaVersion identifies the compact EUR-base daily snapshot format.
+	CompactSchemaVersion = 2
 )
+
+// CompactSnapshot is the single ~4 KB EUR-base daily snapshot written to
+// snapshots/<date>.json and latest.json in the off-the-fork compact layout.
+// Edge readers compute any from->to pair via CrossRate(Rates, from, to) with
+// 0-ULP IEEE-754 parity against PrecomputeObjects.
+type CompactSnapshot struct {
+	SchemaVersion int                `json:"schemaVersion"`
+	Date          string             `json:"date"`
+	Base          string             `json:"base"`
+	Rates         map[string]float64 `json:"rates"`
+	SHA256        string             `json:"sha256"`
+	GeneratedAt   string             `json:"generatedAt,omitempty"`
+	Sources       []string           `json:"sources,omitempty"`
+}
+
+// CompactSnapshotPath returns the immutable daily snapshot key for a date.
+func CompactSnapshotPath(date string) string {
+	return "snapshots/" + date + ".json"
+}
+
+// CompactRatesSHA256 computes a deterministic lowercase-hex SHA-256 over the
+// sorted lowercase EUR-base rate payload `{base,date,rates}`, matching the
+// Worker's `computeSnapshotSha256` digest format.
+func CompactRatesSHA256(date string, rates map[string]float64) (string, error) {
+	lower := make(map[string]float64, len(rates)+1)
+	for code, rate := range rates {
+		lower[toLowerASCII(code)] = rate
+	}
+	if _, ok := lower["eur"]; !ok {
+		lower["eur"] = 1
+	}
+	payload := struct {
+		Base  string             `json:"base"`
+		Date  string             `json:"date"`
+		Rates map[string]float64 `json:"rates"`
+	}{
+		Base:  "eur",
+		Date:  date,
+		Rates: lower,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// PublishCompact reconciles rates with the same 2-of-N quorum, freshness, and
+// coverage gates as PublishLatest, then writes ONLY 3 compact objects instead
+// of N per-currency cross-pair matrices:
+//  1. snapshots/<date>.json (~4 KB, immutable EUR-base snapshot + SHA-256)
+//  2. latest.json           (~4 KB, latest EUR-base snapshot + SHA-256)
+//  3. meta.json             (completion manifest written strictly last)
+func PublishCompact(ctx context.Context, sources []Source, w ObjectWriter, cfg PublishConfig) (PublishResult, error) {
+	if cfg.MinAgree < 1 {
+		return PublishResult{}, fmt.Errorf("fx: MinAgree must be >= 1, got %d", cfg.MinAgree)
+	}
+	if w == nil {
+		return PublishResult{}, errors.New("fx: nil object writer")
+	}
+
+	snaps := fetchAll(ctx, sources)
+	fetched := snapshotSources(snaps)
+	fresh := freshSnapshots(snaps, cfg.now(), cfg.maxRateAge(), cfg.allowUndatedSet())
+	freshSources := snapshotSources(fresh)
+
+	if len(snaps) > 0 && len(fresh) == 0 {
+		return PublishResult{}, fmt.Errorf("%w: all %d snapshots older than %s or missing valid date (fetched: %s)",
+			ErrStaleGate, len(snaps), cfg.maxRateAge(), strings.Join(fetched, ","))
+	}
+	if len(fresh) < cfg.MinAgree {
+		return PublishResult{Sources: freshSources}, fmt.Errorf("%w: %d fresh usable sources (of %d fetched), need %d",
+			ErrCoverageGate, len(fresh), len(snaps), cfg.MinAgree)
+	}
+
+	rates, failed, err := Reconcile(fresh, cfg.MinAgree)
+	if err != nil {
+		return PublishResult{Sources: freshSources}, fmt.Errorf("fx: reconcile: %w", err)
+	}
+	if len(rates) == 0 {
+		return PublishResult{Sources: freshSources}, ErrEmptyReconcile
+	}
+
+	date := reconciledDate(fresh)
+	generatedAt := cfg.now().UTC().Format(time.RFC3339)
+
+	lowerRates := make(map[string]float64, len(rates)+1)
+	currencies := make([]string, 0, len(rates)+1)
+	for code, rate := range rates {
+		lowerRates[toLowerASCII(code)] = rate
+	}
+	if _, ok := lowerRates["eur"]; !ok {
+		lowerRates["eur"] = 1
+	}
+	for code := range lowerRates {
+		currencies = append(currencies, strings.ToUpper(code))
+	}
+	sort.Strings(currencies)
+
+	digest, err := CompactRatesSHA256(date, lowerRates)
+	if err != nil {
+		return PublishResult{Sources: freshSources}, fmt.Errorf("fx: digest: %w", err)
+	}
+
+	snapshotBody, err := json.Marshal(CompactSnapshot{
+		SchemaVersion: CompactSchemaVersion,
+		Date:          date,
+		Base:          "eur",
+		Rates:         lowerRates,
+		SHA256:        digest,
+		Sources:       freshSources,
+	})
+	if err != nil {
+		return PublishResult{Sources: freshSources}, fmt.Errorf("fx: marshal snapshot: %w", err)
+	}
+
+	latestBody, err := json.Marshal(CompactSnapshot{
+		SchemaVersion: CompactSchemaVersion,
+		Date:          date,
+		Base:          "eur",
+		Rates:         lowerRates,
+		SHA256:        digest,
+		GeneratedAt:   generatedAt,
+		Sources:       freshSources,
+	})
+	if err != nil {
+		return PublishResult{Sources: freshSources}, fmt.Errorf("fx: marshal latest: %w", err)
+	}
+
+	manifestBody, err := json.Marshal(PublishManifest{
+		Base:          "EUR",
+		Date:          date,
+		GeneratedAt:   generatedAt,
+		Sources:       freshSources,
+		Currencies:    currencies,
+		CurrencyCount: len(currencies),
+		FailedQuorum:  failed,
+	})
+	if err != nil {
+		return PublishResult{Sources: freshSources}, fmt.Errorf("fx: marshal %s: %w", MetaObjectPath, err)
+	}
+
+	plan := []encodedArtifact{
+		{path: CompactSnapshotPath(date), body: snapshotBody},
+		{path: CompactLatestObjectPath, body: latestBody},
+		{path: MetaObjectPath, body: manifestBody},
+	}
+
+	written := make([]string, 0, len(plan))
+	for i, item := range plan {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return PublishResult{Sources: freshSources}, newPartialPublishError(written, item.path, plan[i+1:], ctxErr)
+		}
+		if writeErr := w.WriteObject(ctx, item.path, item.body, ObjectContentType, ObjectCacheControl); writeErr != nil {
+			return PublishResult{Sources: freshSources}, newPartialPublishError(written, item.path, plan[i+1:], writeErr)
+		}
+		written = append(written, item.path)
+	}
+
+	return PublishResult{
+		Base:          "EUR",
+		Date:          date,
+		Sources:       freshSources,
+		CurrencyCount: len(currencies),
+		FailedQuorum:  failed,
+	}, nil
+}
 
 // ErrCoverageGate is returned when fewer than minAgree sources passed quorum, so
 // the 2-of-N quorum that fixes the May-2026 SPOF cannot be satisfied.

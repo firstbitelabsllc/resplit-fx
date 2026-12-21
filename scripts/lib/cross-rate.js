@@ -2,10 +2,9 @@
 
 // Canonical FX cross-rate math.
 //
-// Shared by currscript.js, worker/src/fx-publish/build.mjs, and
-// worker/src/fx-contract.mjs so day-0 `latest/{from}.json` files, 30-day
-// windows, and day-1+ `archive-years/{year}.min.json` lookups produce
-// bit-identical IEEE-754 rates with zero truncation drift.
+// Shared by worker/src/fx-contract.mjs and worker/src/fx-publish/compact-publish.mjs
+// so today's `latest.json` quotes and historical `archive-years/{year}.json`
+// lookups produce bit-identical IEEE-754 rates with zero truncation drift.
 
 function isValidPositiveRate(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0

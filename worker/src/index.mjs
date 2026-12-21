@@ -16,6 +16,10 @@ import {
   jsonResponse,
 } from './http.mjs'
 import {
+  createCachedArchiveStore,
+  createR2ArchiveStore,
+} from './fx-store.mjs'
+import {
   captureFxCanaryIncident,
   captureFxCoverageFailure,
   captureFxCoverageMismatch,
@@ -23,13 +27,39 @@ import {
   finishFxCanaryCheckIn,
   getSentryWorkerOptions,
   logFxMonitoringEvent,
+  resolveWorkerRelease,
   startFxCanaryCheckIn,
 } from './monitoring.mjs'
 import { attachRequestCorrelationHeaders, resolveRequestId } from './request-id.mjs'
 import { observeRequest, withFallbackLeg } from './request-observability.mjs'
 
-const ASSET_BASE_URL = 'https://resplit-currency-api.pages.dev'
+const ASSET_BASE_URL = 'https://fx-archive.resplit.app'
+const DEFAULT_STORAGE_FORMAT = 'compact'
 const QUOTE_HISTORY_CACHE_CONTROL = 'public, s-maxage=3600, stale-while-revalidate=86400'
+const r2StoreCache = new WeakMap()
+
+function resolveFxStoreOptions(env, { bypassCache = false } = {}) {
+  if (env?.FX_ARCHIVE && typeof env.FX_ARCHIVE.get === 'function') {
+    if (bypassCache || env.FX_DISABLE_ISOLATE_CACHE === '1') {
+      return { store: createR2ArchiveStore(env.FX_ARCHIVE), storageFormat: 'compact' }
+    }
+    let cached = r2StoreCache.get(env.FX_ARCHIVE)
+    if (!cached) {
+      cached = createCachedArchiveStore(createR2ArchiveStore(env.FX_ARCHIVE))
+      r2StoreCache.set(env.FX_ARCHIVE, cached)
+    }
+    return { store: cached, storageFormat: 'compact' }
+  }
+  const storageFormat = env?.FX_STORAGE_FORMAT === 'legacy'
+    ? 'legacy'
+    : env?.FX_STORAGE_FORMAT === 'compact'
+      ? 'compact'
+      : DEFAULT_STORAGE_FORMAT
+  return {
+    baseUrl: env?.ASSET_BASE_URL || ASSET_BASE_URL,
+    storageFormat,
+  }
+}
 
 /**
  * @template T
@@ -136,11 +166,12 @@ function handleHealth(request, env) {
     })
   }
 
+  const environment = typeof env.SENTRY_ENVIRONMENT === 'string' ? env.SENTRY_ENVIRONMENT.trim() : ''
   return jsonResponse({
     ok: true,
     service: 'resplit-currency-api',
-    environment: env.SENTRY_ENVIRONMENT || 'unknown',
-    release: env.SENTRY_RELEASE || env.CF_VERSION_METADATA?.id || 'resplit-fx',
+    environment: environment || 'unknown',
+    release: resolveWorkerRelease(env) || 'resplit-fx',
     timestamp: new Date().toISOString(),
   }, {
     requestId,
@@ -180,7 +211,7 @@ async function handleQuote(request, env) {
       from,
       to,
       date,
-      baseUrl: env.ASSET_BASE_URL || ASSET_BASE_URL,
+      ...resolveFxStoreOptions(env),
     })
     if (response.resolutionKind !== 'exact') {
       logFxMonitoringEvent('warn', {
@@ -271,7 +302,7 @@ async function handleHistory(request, env) {
       to,
       start,
       end,
-      baseUrl: env.ASSET_BASE_URL || ASSET_BASE_URL,
+      ...resolveFxStoreOptions(env),
     })
     return jsonResponse(response, {
       requestId,
@@ -309,11 +340,12 @@ async function handleCoverage(request, env) {
   const rawTo = url.searchParams.get('to') ?? 'USD'
   const rawAnchorDate = url.searchParams.get('anchorDate') ?? undefined
   const daysParam = url.searchParams.get('days')
-  // Treat a missing OR empty `days` param as the default window. Without this,
-  // `?days=` (empty string) coerces to 0 and clampDays silently floors it to a
-  // 1-day window instead of the documented 30-day default. Non-empty invalid
+  const trimmedDaysParam = daysParam?.trim()
+  // Treat a missing, empty, or whitespace-only `days` param as the default window.
+  // Without this, `?days=` or `?days=%20` coerces to 0 and clampDays silently floors
+  // it to a 1-day window instead of the documented 30-day default. Non-empty invalid
   // values (e.g. `abc`, `5.5`) still flow through to clampDays, which 400s them.
-  const rawDays = daysParam ? Number(daysParam) : 30
+  const rawDays = trimmedDaysParam ? Number(trimmedDaysParam) : 30
 
   logFxMonitoringEvent('info', {
     signal: 'coverage_entry',
@@ -332,7 +364,7 @@ async function handleCoverage(request, env) {
       to: rawTo,
       anchorDate: rawAnchorDate,
       days: rawDays,
-      baseUrl: env.ASSET_BASE_URL || ASSET_BASE_URL,
+      ...resolveFxStoreOptions(env, { bypassCache: true }),
     })
     const summary = summarizeFxCoverageReport(report)
     const line = `[FX_DIAGNOSTICS] step=done status=200 ${summary}`
@@ -435,7 +467,7 @@ async function runScheduledFxCanary(env, { requestId }) {
 
   try {
     const report = await runFxCanary({
-      baseUrl: env.ASSET_BASE_URL || ASSET_BASE_URL,
+      ...resolveFxStoreOptions(env, { bypassCache: true }),
     })
     checkInStatus = report.ok ? 'ok' : 'error'
 

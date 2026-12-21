@@ -43,6 +43,8 @@ export async function runFxCanary({
   anchorDates,
   days = 30,
   baseUrl,
+  store,
+  storageFormat,
   fetchImpl = fetch,
   buildReport = buildFxCoverageReport,
 } = {}) {
@@ -82,6 +84,8 @@ export async function runFxCanary({
           anchorDate: dateToCheck,
           days,
           baseUrl,
+          store,
+          storageFormat,
           fetchImpl,
         })
         const quote = report?.quote
