@@ -122,6 +122,30 @@ async function loadManifestOrThrow(store) {
 }
 
 /**
+ * Fetch and validate the published FX archive manifest with the standard
+ * timeout and streaming byte cap (supports R2, HTTP compact, and HTTP legacy).
+ *
+ * @param {{
+ *   fetchImpl?: FetchLike
+ *   baseUrl?: string
+ *   store?: ReturnType<typeof createHttpArchiveStore> | null
+ *   storageFormat?: 'compact' | 'legacy'
+ * }} [options]
+ * @returns {Promise<ArchiveManifest>}
+ */
+export async function fetchArchiveManifest({
+  fetchImpl = fetch,
+  baseUrl = DEFAULT_ASSET_BASE_URL,
+  store = null,
+  storageFormat = DEFAULT_STORAGE_FORMAT,
+} = {}) {
+  const activeStore = resolveStore({ store, baseUrl, fetchImpl, storageFormat })
+  const manifest = await loadManifestOrThrow(activeStore)
+  assertValidManifest(manifest)
+  return /** @type {ArchiveManifest} */ (manifest)
+}
+
+/**
  * @param {{
  *   from: string
  *   to: string

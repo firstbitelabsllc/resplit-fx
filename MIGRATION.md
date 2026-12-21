@@ -38,7 +38,7 @@ Run a read-only dry run first to verify every archived snapshot and 0-ULP parity
 node scripts/fx-migrate-to-r2.mjs --legacy-base https://resplit-currency-api.pages.dev
 ```
 
-Stage the verified compact object tree to a temporary directory and upload to R2 in linearizable commit order (immutable `snapshots/*` and `archive-years/YYYY.<sha16>.json` first, `archive-manifest.json` as the atomic commit point, then derived aliases `latest.json`, `archive-years/YYYY.json`, and `meta.json`):
+Stage the verified compact object tree to a temporary directory and upload to R2 in linearizable commit order (immutable `snapshots/*` and `archive-years/YYYY.<sha16>.json` first, `archive-manifest.json` as the atomic commit point, then derived aliases `archive-years/YYYY.json`, `meta.json`, and `latest.json` last):
 
 ```bash
 STAGE=$(mktemp -d)
@@ -51,11 +51,11 @@ for f in "$STAGE"/archive-years/*.*.json; do
   npx wrangler r2 object put "resplit-fx-archive/archive-years/$(basename "$f")" --file "$f" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=31536000, immutable"
 done
 npx wrangler r2 object put resplit-fx-archive/archive-manifest.json --file "$STAGE/archive-manifest.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=60, stale-while-revalidate=86400"
-npx wrangler r2 object put resplit-fx-archive/latest.json --file "$STAGE/latest.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
 for f in "$STAGE"/archive-years/[0-9][0-9][0-9][0-9].json; do
   npx wrangler r2 object put "resplit-fx-archive/archive-years/$(basename "$f")" --file "$f" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
 done
 npx wrangler r2 object put resplit-fx-archive/meta.json --file "$STAGE/meta.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
+npx wrangler r2 object put resplit-fx-archive/latest.json --file "$STAGE/latest.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
 rm -rf "$STAGE"
 ```
 
@@ -63,13 +63,13 @@ Verify readback against `https://fx-archive.resplit.app/archive-manifest.json` a
 
 ## Phase 2: Dual-Write and Shadow Verification (Zero Risk)
 
-1. Attach `FX_ARCHIVE` (`resplit-fx-archive`) to the publisher Worker and set `FX_PUBLISH_TARGET=dual` during the transition window so both R2 (authoritative compact-v2) and legacy Pages (3rd-tier emergency fallback for older shipped mobile apps) stay current daily.
-2. Deploy `resplit-fx` from this repo on its `workers.dev` shadow URL (no production route change yet) bound to `FX_ARCHIVE`.
-3. Compare `/quote`, `/history`, and `/coverage` between live `https://fx.resplit.app` and the R2-backed shadow Worker across core and exotic pairs plus historical dates (`0`, `7`, `30`, `180` days ago). Confirm zero rate or status mismatches for 7 consecutive days.
+1. Attach `FX_ARCHIVE` (`resplit-fx-archive`) to the monorepo `resplit-fx-publish` Worker with `FX_PUBLISH_TARGET=dual` (or run standalone `resplit-fx-publish-compact` from this repo alongside `resplit-fx-publish`) so both R2 (authoritative compact-v2) and legacy Pages (3rd-tier emergency fallback for older shipped mobile apps) stay current daily.
+2. Deploy standalone `resplit-fx-gateway` from this repo on its `workers.dev` shadow URL (no production route change yet, never touching live `resplit-fx` `/ocr/*` routes) bound to `FX_ARCHIVE`.
+3. Compare `/quote`, `/history`, and `/coverage` between live `https://fx.resplit.app` and the R2-backed shadow `resplit-fx-gateway` across core and exotic pairs plus historical dates (`0`, `7`, `30`, `180` days ago). Confirm zero rate or status mismatches for 7 consecutive days.
 
 ## Phase 3: Cut Over Production Reads to R2
 
-1. Bind `FX_ARCHIVE` (`resplit-fx-archive`) on the production gateway serving `fx.resplit.app` (or route `/quote`, `/history`, `/coverage`, `/cron/fx-canary` to the standalone `resplit-fx` Worker so FX releases are permanently decoupled from OCR deploys).
+1. Bind `FX_ARCHIVE` (`resplit-fx-archive`) on the production gateway serving `fx.resplit.app` (or route `/quote`, `/history`, `/coverage`, `/cron/fx-canary` specifically to `resplit-fx-gateway` while keeping `/ocr/*` on the existing OCR Worker so FX releases are permanently decoupled from OCR deploys).
 2. Update web mirror (`/api/fx/*`) configuration to read compact JSON from `https://fx-archive.resplit.app`.
 3. Probe live readback:
    ```bash
@@ -85,7 +85,7 @@ Shipped mobile apps try `fx.resplit.app` first and `www.resplit.app/api/fx` seco
 
 1. Ship updated mobile builds that remove direct `resplit-currency-api.pages.dev` and `github.io/resplit-currency-api` emergency URLs.
 2. Once legacy Pages request volume drops to negligible levels in Cloudflare Analytics (or minimum supported app version passes the updated build):
-   - Switch publisher to `FX_PUBLISH_TARGET=r2` (or deploy `wrangler.fx-publish.jsonc` directly from this repo) and remove `CLOUDFLARE_PAGES_API_TOKEN`.
+   - Switch publisher to `FX_PUBLISH_TARGET=r2` (or let `resplit-fx-publish-compact` from `wrangler.fx-publish.jsonc` become the sole publisher and retire legacy `resplit-fx-publish`) and remove `CLOUDFLARE_PAGES_API_TOKEN`.
    - Delete the `resplit-currency-api` Cloudflare Pages project.
    - Disable GitHub Pages on `firstbitelabsllc/resplit-currency-api` and archive the legacy fork repository.
 

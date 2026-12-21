@@ -86,13 +86,17 @@ function toHex(buffer) {
   return hex
 }
 
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 function canonicalValue(value) {
   if (Array.isArray(value)) {
     return value.map(canonicalValue)
   }
   if (value && typeof value === 'object') {
     const sorted = {}
-    for (const key of Object.keys(value).sort((a, b) => a.localeCompare(b))) {
+    for (const key of Object.keys(value).sort(compareCodeUnits)) {
       if (value[key] !== undefined) {
         sorted[key] = canonicalValue(value[key])
       }
@@ -104,8 +108,9 @@ function canonicalValue(value) {
 
 export function canonicalizeRates(rates) {
   const sorted = {}
-  for (const key of Object.keys(rates || {}).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))) {
-    const lower = key.toLowerCase()
+  const entries = Object.keys(rates || {}).map((key) => ({ key, lower: key.toLowerCase() }))
+  entries.sort((a, b) => compareCodeUnits(a.lower, b.lower))
+  for (const { key, lower } of entries) {
     const val = rates[key]
     if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
       sorted[lower] = val
@@ -508,12 +513,6 @@ export function createR2ArchiveStore(bucket, { maxBytes = MAX_FX_JSON_BYTES } = 
         )
       }
       return { key: MANIFEST_KEY, etag: result.etag ?? null, sha256 }
-    },
-
-    async deleteSnapshot(date) {
-      if (typeof bucket.delete === 'function') {
-        await bucket.delete(snapshotKey(date))
-      }
     },
   }
 }

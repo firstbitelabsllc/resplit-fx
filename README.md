@@ -28,7 +28,7 @@ flowchart LR
   end
 
   subgraph WritePath["Write Path (Isolated Credentials)"]
-    CronPub["Cloudflare Cron Publisher (resplit-fx-publish)"]
+    CronPub["Cloudflare Cron Publisher (resplit-fx-publish-compact)"]
     GoPub["Go Quorum Publisher (cmd/fx-publish)"]
   end
 
@@ -39,7 +39,7 @@ flowchart LR
   end
 
   subgraph ReadPath["Read Path (Public Edge)"]
-    Worker["Cloudflare Worker Gateway (resplit-fx)"]
+    Worker["Cloudflare Worker Gateway (resplit-fx-gateway)"]
     Canary["Daily Canary Cron (13:00 UTC)"]
   end
 

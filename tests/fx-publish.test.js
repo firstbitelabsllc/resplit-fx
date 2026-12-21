@@ -251,6 +251,99 @@ test('mid-write fault before manifest leaves archive untouched; post-manifest cr
   assert.equal(latestAfterHeal.date, PUBLISH_DATE)
 })
 
+test('post-manifest crash on multi-year archive heals ALL committed years, meta.json, and latest.json last', async () => {
+  const donor = loadParitySnapshots().find((s) => s.date === PRIOR_DATE)
+  const twoYearSnapshots = [
+    { date: '2025-12-31', base: 'eur', rates: normalizeRates(donor.rates) },
+    ...loadParitySnapshots().filter((s) => s.date <= PRIOR_DATE),
+  ]
+  const { bucket, store } = await seedCompactStoreFromSnapshots(twoYearSnapshots, { latestDate: PRIOR_DATE })
+  const { runCompactDailyPublish } = await import('../worker/src/fx-publish/compact-publish.mjs')
+
+  // Simulate post-manifest crash before writing derived aliases; also corrupt prior year unversioned alias.
+  bucket.objects.delete('archive-years/2025.json')
+  bucket.failOnPutKey = 'latest.json'
+  await assert.rejects(
+    () => runCompactDailyPublish({
+      now: NOW,
+      fetchImpl: makeUpstreamFetch({ [ER_API_URL]: ER_API_TEXT, [FRANKFURTER_URL]: FRANKFURTER_TEXT }),
+      store,
+      requireFullArchiveSpan: false,
+    }),
+    /Injected R2 put failure on latest\.json/
+  )
+
+  bucket.failOnPutKey = null
+  bucket.putLog.length = 0
+  const healed = await runCompactDailyPublish({
+    now: NOW,
+    fetchImpl: async () => { throw new Error('self-heal must not re-fetch upstream') },
+    store,
+    requireFullArchiveSpan: false,
+  })
+  assert.equal(healed.status, 'published')
+  assert.deepEqual(bucket.putLog.map((p) => p.key), [
+    'archive-years/2025.json',
+    'archive-years/2026.json',
+    'meta.json',
+    'latest.json',
+  ])
+  assert.ok(bucket.objects.has('archive-years/2025.json'), 'prior year alias must be restored by self-heal')
+})
+
+test('runCompactRangeBackfill writes year -> meta -> latest LAST and self-heals after crash before latest.json', async () => {
+  const priorSnapshots = loadParitySnapshots().filter((s) => s.date <= PRIOR_DATE)
+  const { bucket, store } = await seedCompactStoreFromSnapshots(priorSnapshots, { latestDate: PRIOR_DATE })
+  const { runCompactRangeBackfill } = await import('../worker/src/fx-publish/compact-publish.mjs')
+  const { buildFxQuoteResponse } = await import('../worker/src/fx-contract.mjs')
+
+  bucket.failOnPutKey = 'latest.json'
+  await assert.rejects(
+    () => runCompactRangeBackfill({
+      days: [{
+        kind: 'saved_upstream',
+        date: PUBLISH_DATE,
+        generatedAt: NOW,
+        erApiText: ER_API_TEXT,
+        frankfurterText: FRANKFURTER_TEXT,
+      }],
+      store,
+      today: PUBLISH_DATE,
+    }),
+    /Injected R2 put failure on latest\.json/
+  )
+
+  // Verify year alias and meta.json committed BEFORE latest.json failed.
+  const keysBeforeCrash = bucket.putLog.map((p) => p.key)
+  const manifestIdx = keysBeforeCrash.indexOf('archive-manifest.json')
+  const yearAliasIdx = keysBeforeCrash.indexOf('archive-years/2026.json')
+  const metaIdx = keysBeforeCrash.indexOf('meta.json')
+  assert.ok(manifestIdx >= 0 && yearAliasIdx > manifestIdx && metaIdx > yearAliasIdx)
+
+  // Live /quote for PUBLISH_DATE still serves exact via archive-manifest.json!
+  const q = await buildFxQuoteResponse({ from: 'USD', to: 'EUR', date: PUBLISH_DATE, store })
+  assert.equal(q.resolutionKind, 'exact')
+  assert.equal(q.resolvedDate, PUBLISH_DATE)
+
+  // Retry self-heals latest.json cleanly.
+  bucket.failOnPutKey = null
+  bucket.putLog.length = 0
+  const healed = await runCompactRangeBackfill({
+    days: [{
+      kind: 'saved_upstream',
+      date: PUBLISH_DATE,
+      generatedAt: NOW,
+      erApiText: ER_API_TEXT,
+      frankfurterText: FRANKFURTER_TEXT,
+    }],
+    store,
+    today: PUBLISH_DATE,
+  })
+  assert.equal(healed.status, 'published')
+  assert.equal(bucket.putLog.at(-1).key, 'latest.json')
+  assert.equal((await store.readLatest()).date, PUBLISH_DATE)
+})
+
 test('concurrent writer racing archive-manifest.json fails closed via ETag CAS without clobbering winner', async () => {
   const priorSnapshots = loadParitySnapshots().filter((s) => s.date <= PRIOR_DATE)
   const { bucket, store } = await seedCompactStoreFromSnapshots(priorSnapshots, { latestDate: PRIOR_DATE })
@@ -511,6 +604,11 @@ test('migrateLegacyPagesToCompactStore migrates legacy Pages layout to R2 with 0
     bucket.putLog.slice(0, manifestIdx).every((entry) => entry.key.startsWith('snapshots/') || /^archive-years\/\d{4}\.[0-9a-f]{16}\.json$/.test(entry.key)),
     'only immutable snapshots and immutable year bundles may precede archive-manifest.json'
   )
+  assert.deepEqual(
+    bucket.putLog.slice(manifestIdx + 1).map((entry) => entry.key),
+    ['archive-years/2025.json', 'archive-years/2026.json', 'meta.json', 'latest.json'],
+    'derived aliases must write year -> meta -> latest LAST'
+  )
 
   // Compare Worker /quote and /history output: R2 compact vs legacy HTTP must be identical!
   const [compactQuote, legacyQuote] = await Promise.all([
@@ -534,4 +632,25 @@ test('migrateLegacyPagesToCompactStore migrates legacy Pages layout to R2 with 0
     () => store.readYear('2026', { objectKey: 'archive-years/2025.json' }),
     /Unsafe FX archive year key/
   )
+
+  // Explicit FX_STORAGE_FORMAT=legacy must override even a bound FX_ARCHIVE R2 bucket for instant rollback.
+  const { handleRequest } = await import('../worker/src/index.mjs')
+  const originalFetch = global.fetch
+  let legacyHitCount = 0
+  global.fetch = async (url) => {
+    legacyHitCount += 1
+    return legacyFetch(url)
+  }
+  try {
+    bucket.getLog.length = 0
+    const res = await handleRequest(
+      new Request('https://fx.resplit.app/quote?from=USD&to=JPY&date=2026-11-10'),
+      { FX_ARCHIVE: bucket, FX_STORAGE_FORMAT: 'legacy', ASSET_BASE_URL: legacyBase }
+    )
+    assert.equal(res.status, 200)
+    assert.equal(bucket.getLog.length, 0, 'FX_STORAGE_FORMAT=legacy must bypass bound FX_ARCHIVE R2 bucket')
+    assert.ok(legacyHitCount >= 1, 'FX_STORAGE_FORMAT=legacy must serve from legacy HTTP base URL')
+  } finally {
+    global.fetch = originalFetch
+  }
 })

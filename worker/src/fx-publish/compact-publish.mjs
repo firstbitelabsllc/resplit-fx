@@ -727,6 +727,42 @@ async function isAlreadyPublishedToday({ store, manifest, publishDate }) {
   return Number.isFinite(usdEur) && usdEur > 0
 }
 
+async function healDerivedAliases({ store, archive, manifest, now }) {
+  const publishDate = manifest?.latestDate
+  if (!publishDate) return null
+  const committedSnap = await store.readSnapshot(publishDate, { expectedSha256: manifest.latestSha256 ?? null })
+  if (!committedSnap) return null
+  const committedYears = Object.keys(manifest.yearKeys || manifest.yearDigests || {}).sort()
+  const healedPkg = await buildCompactPackage({
+    dateToday: publishDate,
+    latestRates: committedSnap.rates,
+    archiveSnapshots: archive.loadAll({ latestDate: publishDate }),
+    reconciliation: committedSnap.publishedSource
+      ? {
+        publishedSource: committedSnap.publishedSource,
+        stale: Boolean(committedSnap.stale),
+        sources: committedSnap.sources ?? [],
+        agreement: committedSnap.agreement ?? null,
+        trustedCurrencyBaseline: committedSnap.trustedCurrencyBaseline ?? null,
+        quarantinedAnomalies: committedSnap.quarantinedAnomalies ?? [],
+        quarantinedStreaks: committedSnap.quarantinedStreaks ?? {},
+      }
+      : null,
+    generatedAt: manifest.generatedAt || now.toISOString(),
+    touchedYears: committedYears.length > 0 ? committedYears : undefined,
+  })
+  for (const year of healedPkg.touchedYears) {
+    const expectedDigest = manifest.yearDigests?.[year]
+    if (expectedDigest && healedPkg.yearDigests[year] !== expectedDigest) {
+      throw new Error(`Self-heal digest mismatch for archive-years/${year}.json`)
+    }
+    await store.putYear(year, healedPkg.yearTexts.get(year), healedPkg.yearDigests[year])
+  }
+  await store.putMeta(healedPkg.metaText, healedPkg.metaSha256)
+  await store.putLatest(healedPkg.latestText, healedPkg.latestSha256)
+  return healedPkg
+}
+
 /**
  * Daily compact FX publish targeting an R2 `FxArchiveStore`.
  *
@@ -770,33 +806,10 @@ export async function runCompactDailyPublish({
     }
 
     // Self-heal derived aliases if an earlier run committed archive-manifest.json
-    // for today but crashed before updating latest.json / unversioned year alias / meta.json.
+    // for today but crashed before updating all unversioned year aliases / meta.json / latest.json.
     if (!dryRun && baselineManifest?.latestDate === publishDate) {
-      const committedSnap = await store.readSnapshot(publishDate, { expectedSha256: baselineManifest.latestSha256 ?? null })
-      if (committedSnap) {
-        const healedPkg = await buildCompactPackage({
-          dateToday: publishDate,
-          latestRates: committedSnap.rates,
-          archiveSnapshots: archive.loadAll({ latestDate: publishDate }),
-          reconciliation: committedSnap.publishedSource
-            ? {
-              publishedSource: committedSnap.publishedSource,
-              stale: Boolean(committedSnap.stale),
-              sources: committedSnap.sources ?? [],
-              agreement: committedSnap.agreement ?? null,
-              trustedCurrencyBaseline: committedSnap.trustedCurrencyBaseline ?? null,
-              quarantinedAnomalies: committedSnap.quarantinedAnomalies ?? [],
-              quarantinedStreaks: committedSnap.quarantinedStreaks ?? {},
-            }
-            : null,
-          generatedAt: baselineManifest.generatedAt || now.toISOString(),
-          touchedYears: [publishDate.slice(0, 4)],
-        })
-        for (const year of healedPkg.touchedYears) {
-          await store.putYear(year, healedPkg.yearTexts.get(year), healedPkg.yearDigests[year])
-        }
-        await store.putMeta(healedPkg.metaText, healedPkg.metaSha256)
-        await store.putLatest(healedPkg.latestText, healedPkg.latestSha256)
+      const healedPkg = await healDerivedAliases({ store, archive, manifest: baselineManifest, now })
+      if (healedPkg) {
         telemetry.served = { production: publishDate }
         return {
           status: 'published',
@@ -1142,6 +1155,22 @@ export async function runCompactRangeBackfill({
   }
 
   if (applied.length === 0) {
+    // Self-heal derived aliases if a prior backfill committed archive-manifest.json
+    // but crashed before finishing unversioned year aliases / meta.json / latest.json.
+    if (!dryRun && baselineManifest?.latestDate && !(await isAlreadyPublishedToday({ store, manifest: baselineManifest, publishDate: baselineManifest.latestDate }))) {
+      const healedPkg = await healDerivedAliases({ store, archive, manifest: baselineManifest, now })
+      if (healedPkg) {
+        return {
+          status: 'published',
+          appliedDates: [],
+          skippedDates,
+          touchedYears: healedPkg.touchedYears,
+          advancedLatest: true,
+          latestDate: baselineManifest.latestDate,
+          sha256: healedPkg.latestSha256,
+        }
+      }
+    }
     return {
       status: 'already_published',
       appliedDates: [],
@@ -1201,7 +1230,7 @@ export async function runCompactRangeBackfill({
   }
 
   // Linearizable commit: immutable daily snapshots + immutable content-addressed
-  // year bundles -> CAS manifest commit -> derived aliases (latest only if advancing).
+  // year bundles -> CAS manifest commit -> derived aliases (year -> meta -> latest LAST).
   for (const item of applied) {
     await store.putSnapshotImmutable(item.date, item.snapshotText, item.sha256)
   }
@@ -1212,13 +1241,13 @@ export async function runCompactRangeBackfill({
     expectedEtag: manifestEtag,
     sha256: pkg.manifestSha256,
   })
-  if (advancedLatest) {
-    await store.putLatest(pkg.latestText, pkg.latestSha256)
-  }
   for (const year of pkg.touchedYears) {
     await store.putYear(year, pkg.yearTexts.get(year), pkg.yearDigests[year])
   }
   await store.putMeta(pkg.metaText, pkg.metaSha256)
+  if (advancedLatest) {
+    await store.putLatest(pkg.latestText, pkg.latestSha256)
+  }
 
   return {
     status: 'published',
@@ -1356,11 +1385,11 @@ export async function migrateLegacyPagesToCompactStore({
     expectedEtag: manifestEtag,
     sha256: pkg.manifestSha256,
   })
-  await store.putLatest(pkg.latestText, pkg.latestSha256)
   for (const [year, yearText] of pkg.yearTexts.entries()) {
     await store.putYear(year, yearText, pkg.yearDigests[year])
   }
   await store.putMeta(pkg.metaText, pkg.metaSha256)
+  await store.putLatest(pkg.latestText, pkg.latestSha256)
 
   log(`Migrated ${snapshots.length} snapshots (${pkg.yearTexts.size} years, ${verifiedParityPairs} 0-ULP parity pairs) to compact R2 store`)
   return {

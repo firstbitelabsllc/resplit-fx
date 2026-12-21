@@ -937,7 +937,9 @@ export async function captureFxCanaryIncident(report, requestId, env) {
       scope.setContext('fxCanary', {
         checkedAt: report.checkedAt,
         mismatchCount: report.mismatchCount,
+        quoteMismatchCount: report.quoteMismatchCount ?? null,
         failureCount: report.failureCount,
+        adjustedHistoricalAnchors: report.adjustedHistoricalAnchors ?? [],
         failingChecks,
         requestId,
       })

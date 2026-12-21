@@ -1,9 +1,13 @@
-// Daily FX rate publisher Worker (`resplit-fx-publish`).
+// Compact R2 daily FX publisher Worker (`resplit-fx-publish-compact`).
 // Isolated from the public read Worker (`wrangler.jsonc`) so R2 write access
-// stays strictly off the public read path. Publishes 5 compact EUR-base objects
-// (~4 KB daily snapshot + active year rollup + latest + meta + CAS manifest).
+// stays strictly off the public read path. Publishes 6 compact EUR-base objects
+// (immutable snapshot + immutable year -> CAS manifest -> derived aliases).
+//
+// SAFETY: Named `resplit-fx-publish-compact` (NOT `resplit-fx-publish`) so it
+// can run in parallel alongside legacy Pages publishing during Phases 1-3 and
+// never halts legacy `resplit-currency-api.pages.dev` updates before Phase 4.
 {
-  "name": "resplit-fx-publish",
+  "name": "resplit-fx-publish-compact",
   "main": "worker/src/fx-publish/entry.mjs",
   "compatibility_date": "2026-03-17",
   "compatibility_flags": ["nodejs_compat"],

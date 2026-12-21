@@ -11,8 +11,9 @@
 // Without `--out-dir`, runs as a read-only dry-run verifying every snapshot,
 // computing all SHA-256 digests, and proving 0-ULP bit-exact parity against
 // legacy `latest/usd.json`. With `--out-dir`, writes the exact compact R2 object
-// tree to disk (in atomic upload order, `archive-manifest.json` last) ready for
-// `wrangler r2 object put` or R2 S3 bulk sync.
+// tree to disk (in linearizable upload order: immutable snapshots + immutable year
+// bundles -> archive-manifest.json commit -> derived aliases with latest.json last)
+// ready for `wrangler r2 object put` or R2 S3 bulk sync.
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'

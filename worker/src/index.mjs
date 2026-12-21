@@ -39,6 +39,15 @@ const QUOTE_HISTORY_CACHE_CONTROL = 'public, s-maxage=3600, stale-while-revalida
 const r2StoreCache = new WeakMap()
 
 function resolveFxStoreOptions(env, { bypassCache = false } = {}) {
+  const explicitFormat = String(env?.FX_STORAGE_FORMAT || '').trim().toLowerCase()
+  // Explicit `FX_STORAGE_FORMAT=legacy` overrides even a bound `FX_ARCHIVE` R2 bucket
+  // so operators have an instant env-var rollback without unbinding R2.
+  if (explicitFormat === 'legacy') {
+    return {
+      baseUrl: env?.ASSET_BASE_URL || ASSET_BASE_URL,
+      storageFormat: 'legacy',
+    }
+  }
   if (env?.FX_ARCHIVE && typeof env.FX_ARCHIVE.get === 'function') {
     if (bypassCache || env.FX_DISABLE_ISOLATE_CACHE === '1') {
       return { store: createR2ArchiveStore(env.FX_ARCHIVE), storageFormat: 'compact' }
@@ -50,11 +59,9 @@ function resolveFxStoreOptions(env, { bypassCache = false } = {}) {
     }
     return { store: cached, storageFormat: 'compact' }
   }
-  const storageFormat = env?.FX_STORAGE_FORMAT === 'legacy'
-    ? 'legacy'
-    : env?.FX_STORAGE_FORMAT === 'compact'
-      ? 'compact'
-      : DEFAULT_STORAGE_FORMAT
+  const storageFormat = explicitFormat === 'compact'
+    ? 'compact'
+    : DEFAULT_STORAGE_FORMAT
   return {
     baseUrl: env?.ASSET_BASE_URL || ASSET_BASE_URL,
     storageFormat,
