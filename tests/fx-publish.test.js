@@ -524,4 +524,14 @@ test('migrateLegacyPagesToCompactStore migrates legacy Pages layout to R2 with 0
     buildFxHistoryResponse({ from: 'AED', to: 'USD', start: '2026-10-11', end: '2026-11-11', baseUrl: legacyBase, fetchImpl: legacyFetch, storageFormat: 'legacy' }),
   ])
   assert.deepEqual(compactHistory, legacyHistory)
+
+  // Tampered or path-traversing yearKeys in manifest must fail closed.
+  await assert.rejects(
+    () => store.readYear('2026', { objectKey: '../secrets.json' }),
+    /Unsafe FX archive year key/
+  )
+  await assert.rejects(
+    () => store.readYear('2026', { objectKey: 'archive-years/2025.json' }),
+    /Unsafe FX archive year key/
+  )
 })

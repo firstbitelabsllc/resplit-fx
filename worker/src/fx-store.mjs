@@ -2,11 +2,12 @@
 //
 // Decouples FX reads and daily/backfill writes from the legacy 1,471-file
 // fork-era Pages layout. The canonical `compact-v2` layout stores ONLY:
-//   - snapshots/YYYY-MM-DD.json   (~4 KB/day, immutable, EUR-base, SHA-256 hashed)
-//   - archive-years/YYYY.json     (compact yearly EUR-base rollup, <=2 active files)
-//   - latest.json                 (~4 KB, latest EUR-base snapshot)
-//   - meta.json                   (~5 KB, operational summary)
-//   - archive-manifest.json       (~6-32 KB, written strictly last with ETag CAS)
+//   - snapshots/YYYY-MM-DD.json          (~4 KB/day, immutable, EUR-base, SHA-256 hashed)
+//   - archive-years/YYYY.<sha16>.json    (content-addressed immutable yearly EUR-base rollup)
+//   - archive-manifest.json              (~6-46 KB, single-point ETag CAS commit)
+//   - archive-years/YYYY.json            (derived compatibility alias)
+//   - meta.json                          (~6 KB, derived operational summary)
+//   - latest.json                        (~4-6 KB, derived alias written last)
 //
 // All cross-rates (`to / from`) are computed deterministically at the Worker
 // edge via `scripts/lib/cross-rate.js` (0-ULP IEEE-754 parity with legacy files).
@@ -27,6 +28,21 @@ export function snapshotKey(date) {
 
 export function yearKey(year, digestPrefix = null) {
   return digestPrefix ? `archive-years/${year}.${digestPrefix}.json` : `archive-years/${year}.json`
+}
+
+const YEAR_4D = /^\d{4}$/
+
+export function resolveSafeYearKey(year, objectKey = null) {
+  const normalizedYear = String(year || '')
+  if (!YEAR_4D.test(normalizedYear)) {
+    throw new Error(`Invalid FX archive year: ${normalizedYear}`)
+  }
+  if (!objectKey) return yearKey(normalizedYear)
+  const expected = new RegExp(`^archive-years/${normalizedYear}(?:\\.[0-9a-f]{16})?\\.json$`)
+  if (typeof objectKey !== 'string' || !expected.test(objectKey)) {
+    throw new Error(`Unsafe FX archive year key for ${normalizedYear}: ${objectKey}`)
+  }
+  return objectKey
 }
 
 export class ImmutableSnapshotConflictError extends Error {
@@ -296,7 +312,7 @@ export function createR2ArchiveStore(bucket, { maxBytes = MAX_FX_JSON_BYTES } = 
     },
 
     async readYearWithEtag(year, { expectedSha256 = null, objectKey = null } = {}) {
-      const key = objectKey || yearKey(year)
+      const key = resolveSafeYearKey(year, objectKey)
       const obj = await readObjectText(key)
       if (!obj) return null
       await verifyTextDigest(obj.text, expectedSha256, key)
@@ -304,7 +320,7 @@ export function createR2ArchiveStore(bucket, { maxBytes = MAX_FX_JSON_BYTES } = 
     },
 
     async readYear(year, { expectedSha256 = null, objectKey = null } = {}) {
-      const key = objectKey || yearKey(year)
+      const key = resolveSafeYearKey(year, objectKey)
       const obj = await readObjectText(key)
       if (!obj) {
         throw new Error(`FX archive year ${year} missing from R2 (${key})`)
@@ -552,8 +568,8 @@ export function createHttpArchiveStore({
 
     async readYear(year, { expectedSha256 = null, objectKey = null } = {}) {
       const path = normalizedFormat === 'compact'
-        ? `/${objectKey || yearKey(year)}`
-        : `/archive-years/${year}.min.json`
+        ? `/${resolveSafeYearKey(year, objectKey)}`
+        : `/archive-years/${resolveSafeYearKey(year).slice('archive-years/'.length, -'.json'.length)}.min.json`
       const url = `${normalizedBase}${path}`
       const { text } = await fetchTextBounded(url, fetchImpl, { timeoutMs, maxBytes })
       if (normalizedFormat === 'compact') {
