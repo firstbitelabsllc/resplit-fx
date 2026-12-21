@@ -12,12 +12,18 @@ const {
   PRIMARY_MIN_CURRENCIES,
   SECONDARY_MIN_CURRENCIES,
   BASE_SELF_RATE_EPSILON,
+  MAX_QUARANTINED_ANOMALIES,
+  PROTECTED_CORE_CURRENCIES,
+  REFUSE_TOLERANCE,
   fetchErApiSnapshot,
   fetchFrankfurterSnapshot,
   buildReconciliation,
   evaluateCrossSourceAgreement,
   findMissingCurrencyCodes,
+  isSecondaryFresh,
   quarantineGrossRateAnomalies,
+  quarantineWithheldCodes,
+  relativeDifference,
   snapshotAgeHours
 } = sources
 const { snapshotCurrencyCodes } = snapshotCoverage
@@ -168,6 +174,98 @@ export function createFetchJson(fetchImpl, { defaultTimeoutMs = DEFAULT_UPSTREAM
   }
 }
 
+/** The newest archived rate for `code` before `beforeDate`, or null. */
+function latestArchivedRate({ archive, beforeDate, code }) {
+  const dates = archive.listDates().filter((date) => date < beforeDate)
+  for (let index = dates.length - 1; index >= 0; index -= 1) {
+    const rate = archive.loadRecord(dates[index])?.rates?.[code]
+    if (Number.isFinite(rate) && rate > 0) return { date: dates[index], rate }
+  }
+  return null
+}
+
+/**
+ * One bad minor currency must not stop the rest, and its old rate must not be
+ * repeated. The first day of a >2x move carries the prior rate, recorded and
+ * warned. From the second day the currency is left out. It returns when the
+ * upstream is back within 2x of its last archived rate, or when a fresh second
+ * source agrees with the new level within REFUSE_TOLERANCE.
+ *
+ * `priorStreaks` null means the day count could not be read, so nothing is
+ * carried. A currency absent from the prior day is judged against its last
+ * archived rate; otherwise a bad value would return as a new currency.
+ */
+function quarantineRates({ rates: candidateRates, secondary, publishDate, archive, prior, priorStreaks }) {
+  const streaks = priorStreaks ?? {}
+  const secondaryRates = secondary && isSecondaryFresh(secondary.date, publishDate) ? secondary.rates : {}
+  const secondaryDiff = (code, rate) => Object.hasOwn(secondaryRates, code)
+    ? relativeDifference(rate, secondaryRates[code])
+    : null
+
+  const referenceRates = { ...prior.rates }
+  const referenceDates = {}
+  const unjudged = []
+  for (const code of new Set([...Object.keys(candidateRates), ...Object.keys(streaks)])) {
+    const rate = candidateRates[code]
+    const inPrior = Object.hasOwn(prior.rates, code)
+    if (rate !== undefined && inPrior) continue
+    const agreed = rate === undefined ? null : secondaryDiff(code, rate)
+    if (agreed !== null && agreed <= REFUSE_TOLERANCE) continue
+    const last = inPrior
+      ? { date: prior.date, rate: prior.rates[code] }
+      : latestArchivedRate({ archive, beforeDate: publishDate, code })
+    if (rate !== undefined && last) {
+      referenceRates[code] = last.rate
+      referenceDates[code] = last.date
+    } else if (Object.hasOwn(streaks, code) && !PROTECTED_CORE_CURRENCIES.has(code)) {
+      // Still quarantined, but the upstream dropped it or its last rate has expired.
+      unjudged.push({
+        code,
+        priorDate: last?.date ?? null,
+        priorRate: last?.rate ?? null,
+        rejectedUpstreamRate: rate ?? null,
+        ratio: null
+      })
+    }
+  }
+
+  const { rates, gross, refused, quarantinedAnomalies } = quarantineGrossRateAnomalies({
+    candidateRates,
+    priorTrustedSnapshot: { date: prior.date, rates: referenceRates }
+  })
+  // Package validation refuses gross moves against the prior day. It cannot see
+  // a currency the prior day lacks, so those are refused here.
+  const unseenByValidation = unjudged.length > 0 || gross.some((entry) => Object.hasOwn(referenceDates, entry.code))
+  if (unseenByValidation && (refused || gross.length + unjudged.length > MAX_QUARANTINED_ANOMALIES)) {
+    const codes = [...gross, ...unjudged].map((entry) => entry.code).sort()
+    const error = new Error(
+      `fx_rate_quarantine_refused: ${codes.join(', ')} failed together; at most ${MAX_QUARANTINED_ANOMALIES} minor currencies and no major one may be quarantined, refusing publish`
+    )
+    error.code = 'FX_QUARANTINE_REFUSED'
+    throw error
+  }
+
+  const anomalies = [
+    ...quarantinedAnomalies.map((entry) => ({ ...entry, priorDate: referenceDates[entry.code] ?? entry.priorDate })),
+    ...unjudged
+  ]
+  const nextStreaks = {}
+  const carried = []
+  const withheld = []
+  for (const entry of anomalies) {
+    const priorDays = streaks[entry.code] ?? (priorStreaks === null ? 1 : 0)
+    const days = priorDays + 1
+    nextStreaks[entry.code] = days
+    const carriedDiff = secondaryDiff(entry.code, entry.priorRate)
+    const carry = days < MAX_CONSECUTIVE_QUARANTINE_DAYS &&
+      Object.hasOwn(prior.rates, entry.code) &&
+      !(carriedDiff !== null && carriedDiff > REFUSE_TOLERANCE)
+    if (!carry) delete rates[entry.code]
+    ;(carry ? carried : withheld).push(entry)
+  }
+  return { rates, anomalies, streaks: nextStreaks, carried, withheld }
+}
+
 /** Mirrors currscript.js fetchReconciledRates with the archive fallback disabled. */
 export async function fetchReconciledRates({
   publishDate,
@@ -177,7 +275,7 @@ export async function fetchReconciledRates({
   capture,
   warn = () => {},
   log = () => {},
-  priorQuarantinedStreaks = null,
+  priorQuarantinedStreaks = {},
   onMetadata = () => {}
 }) {
   const priorTrustedSnapshot = loadPriorTrustedSnapshot({ archive, publishDate })
@@ -216,6 +314,7 @@ export async function fetchReconciledRates({
       const requiredCodes = [...new Set([...trustedCurrencyBaseline.currencyCodes, 'usd'])].sort()
       const baselineRates = Object.fromEntries(requiredCodes.map((code) => [code, 1]))
       const missingCodes = findMissingCurrencyCodes(primary.rates, baselineRates)
+        .filter((code) => PROTECTED_CORE_CURRENCIES.has(code) || !Object.hasOwn(priorQuarantinedStreaks ?? {}, code))
       if (missingCodes.length > 0) {
         const baselineDates = trustedCurrencyBaseline.sources.map((source) => source.date)
         const error = new Error(
@@ -274,73 +373,6 @@ export async function fetchReconciledRates({
     }
   }
 
-  let quarantinedAnomalies = []
-  const quarantinedStreaks = {}
-  if (primary && priorTrustedSnapshot) {
-    const anomalyResult = quarantineGrossRateAnomalies({
-      candidateRates: primary.rates,
-      priorTrustedSnapshot
-    })
-    primary = { ...primary, rates: anomalyResult.rates }
-    const priorStreaks =
-      priorQuarantinedStreaks ||
-      priorTrustedSnapshot.quarantinedStreaks ||
-      priorTrustedSnapshot.coverage?.quarantinedStreaks ||
-      {}
-    quarantinedAnomalies = anomalyResult.quarantinedAnomalies
-    const escalated = []
-    for (const entry of quarantinedAnomalies) {
-      const priorDays = Number.isInteger(priorStreaks[entry.code]) && priorStreaks[entry.code] > 0
-        ? priorStreaks[entry.code]
-        : 0
-      const consecutiveDays = priorDays + 1
-      quarantinedStreaks[entry.code] = consecutiveDays
-      if (consecutiveDays >= MAX_CONSECUTIVE_QUARANTINE_DAYS) {
-        escalated.push({ ...entry, consecutiveDays })
-      }
-    }
-    if (quarantinedAnomalies.length > 0) {
-      const detail = quarantinedAnomalies
-        .map((entry) => `${entry.code} ${entry.rejectedUpstreamRate}->${entry.priorRate} (${entry.ratio.toFixed(4)}x, day ${quarantinedStreaks[entry.code]})`)
-        .join(', ')
-      if (escalated.length > 0) {
-        const error = new Error(
-          `fx_rate_quarantine_escalated: ${escalated.map((entry) => `${entry.code} (day ${entry.consecutiveDays})`).join(', ')} quarantined for >=${MAX_CONSECUTIVE_QUARANTINE_DAYS} consecutive days; refusing silent carry-forward (${detail})`
-        )
-        error.code = 'FX_QUARANTINE_ESCALATED'
-        await capture({
-          signal: 'fx_rate_quarantine_escalated',
-          level: 'error',
-          error,
-          context: {
-            workflow: 'daily_publish',
-            prior_date: priorTrustedSnapshot.date,
-            max_consecutive_quarantine_days: MAX_CONSECUTIVE_QUARANTINE_DAYS,
-            escalated_anomalies: escalated,
-            quarantined_anomalies: quarantinedAnomalies
-          }
-        })
-        throw error
-      }
-      const message = `fx_rate_anomaly_quarantined: ${detail}`
-      warn(message)
-      try {
-        await capture({
-          signal: 'fx_rate_anomaly_quarantined',
-          level: 'warn',
-          message,
-          context: {
-            workflow: 'daily_publish',
-            prior_date: priorTrustedSnapshot.date,
-            quarantined_anomalies: quarantinedAnomalies
-          }
-        })
-      } catch (error) {
-        warn(`fx_rate_anomaly_quarantined monitoring failed: ${error.message}`)
-      }
-    }
-  }
-
   let secondary = null
   try {
     secondary = await fetchFrankfurterSnapshot({ fetchJson })
@@ -354,6 +386,74 @@ export async function fetchReconciledRates({
       error,
       context: { workflow: 'daily_publish', source_url: FRANKFURTER_URL }
     })
+  }
+
+  let quarantinedAnomalies = []
+  let quarantinedStreaks = {}
+  if (primary && priorTrustedSnapshot) {
+    let quarantine
+    try {
+      quarantine = quarantineRates({
+        rates: primary.rates,
+        secondary,
+        publishDate,
+        archive,
+        prior: priorTrustedSnapshot,
+        priorStreaks: priorQuarantinedStreaks
+      })
+    } catch (error) {
+      if (error.code === 'FX_QUARANTINE_REFUSED') {
+        await capture({
+          signal: 'fx_rate_quarantine_escalated',
+          level: 'error',
+          error,
+          context: { workflow: 'daily_publish', prior_date: priorTrustedSnapshot.date }
+        })
+      }
+      throw error
+    }
+    primary = { ...primary, rates: quarantine.rates }
+    quarantinedAnomalies = quarantine.anomalies
+    quarantinedStreaks = quarantine.streaks
+    const describe = (entries) => entries
+      .map((entry) => `${entry.code} (day ${quarantinedStreaks[entry.code]}) upstream ${entry.rejectedUpstreamRate ?? 'missing'} vs ${entry.priorRate ?? 'no archived rate'}${entry.ratio === null ? '' : ` (${entry.ratio.toFixed(4)}x)`}`)
+      .join(', ')
+    const alert = async (issue) => {
+      warn(issue.message)
+      try {
+        await capture(issue)
+      } catch (error) {
+        warn(`${issue.signal} monitoring failed: ${error.message}`)
+      }
+    }
+    if (quarantine.carried.length > 0) {
+      await alert({
+        signal: 'fx_rate_anomaly_quarantined',
+        level: 'warn',
+        message: `fx_rate_anomaly_quarantined: ${describe(quarantine.carried)}`,
+        context: {
+          workflow: 'daily_publish',
+          prior_date: priorTrustedSnapshot.date,
+          quarantined_anomalies: quarantine.carried
+        }
+      })
+    }
+    // Sent on every day the currency stays out, not only the first.
+    if (quarantine.withheld.length > 0) {
+      const message = `fx_rate_quarantine_escalated: published without ${describe(quarantine.withheld)}; refusing silent carry-forward`
+      await alert({
+        signal: 'fx_rate_quarantine_escalated',
+        level: 'error',
+        message,
+        error: new Error(message),
+        context: {
+          workflow: 'daily_publish',
+          prior_date: priorTrustedSnapshot.date,
+          withheld_currencies: quarantine.withheld.map((entry) => entry.code),
+          quarantined_anomalies: quarantine.withheld
+        }
+      })
+    }
   }
 
   const { rates, reconciliation } = buildReconciliation({ primary, secondary, publishDate })
@@ -373,7 +473,8 @@ export async function fetchReconciledRates({
   }
 
   const baselineRates = Object.fromEntries(trustedCurrencyBaseline.currencyCodes.map((code) => [code, 1]))
-  const missingCodes = findMissingCurrencyCodes(rates, baselineRates)
+  const withheldCodes = quarantineWithheldCodes({ rates, quarantinedStreaks })
+  const missingCodes = findMissingCurrencyCodes(rates, baselineRates).filter((code) => !withheldCodes.includes(code))
   if (missingCodes.length > 0) {
     const baselineDates = trustedCurrencyBaseline.sources.map((source) => source.date)
     const error = new Error(

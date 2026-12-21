@@ -413,7 +413,7 @@ test('isolate RAM cache serves warm /quote and /history with zero extra R2 reads
   assert.equal(cachedStore.stats.yearMisses, 1, 'unchanged yearDigest must stay cached across manifest TTL refresh')
 })
 
-test('non-core anomaly quarantines on day 1 and escalates on consecutive day 2; core currency refuses immediately', async () => {
+test('non-core anomaly quarantines on day 1 and is withheld on consecutive day 2; core currency refuses immediately', async () => {
   const priorSnapshots = loadParitySnapshots().filter((s) => s.date <= PRIOR_DATE)
   const { store } = await seedCompactStoreFromSnapshots(priorSnapshots, { latestDate: PRIOR_DATE })
   const { runCompactDailyPublish } = await import('../worker/src/fx-publish/compact-publish.mjs')
@@ -451,23 +451,25 @@ test('non-core anomaly quarantines on day 1 and escalates on consecutive day 2; 
   assert.equal(savedDay1.rates.zwg, priorZwg)
   assert.equal(savedDay1.quarantinedStreaks.zwg, 1)
 
-  // Day 2 consecutive jump on ZWG MUST escalate and refuse publish!
+  // Day 2 consecutive jump on ZWG: the rest publish, ZWG is left out, not carried.
   const day2Date = '2026-11-12'
   const day2Er = JSON.parse(ER_API_TEXT)
   day2Er.time_last_update_utc = 'Thu, 12 Nov 2026 00:02:32 +0000'
   day2Er.rates.ZWG = priorZwg * 5
   const day2Frank = JSON.parse(FRANKFURTER_TEXT)
   day2Frank.date = day2Date
-  await assert.rejects(
-    () => runCompactDailyPublish({
-      now: new Date(`${day2Date}T01:00:00.000Z`),
-      fetchImpl: makeUpstreamFetch({ [ER_API_URL]: JSON.stringify(day2Er), [FRANKFURTER_URL]: JSON.stringify(day2Frank) }),
-      store,
-      requireFullArchiveSpan: false,
-    }),
-    (err) => err.code === 'FX_QUARANTINE_ESCALATED'
-  )
-  assert.equal((await store.readManifest()).manifest.latestDate, PUBLISH_DATE)
+  const day2Captures = []
+  await runCompactDailyPublish({
+    now: new Date(`${day2Date}T01:00:00.000Z`),
+    fetchImpl: makeUpstreamFetch({ [ER_API_URL]: JSON.stringify(day2Er), [FRANKFURTER_URL]: JSON.stringify(day2Frank) }),
+    store,
+    requireFullArchiveSpan: false,
+    capture: async (issue) => day2Captures.push(issue),
+  })
+  assert.ok(day2Captures.some((c) => c.signal === 'fx_rate_quarantine_escalated' && c.level === 'error'))
+  const savedDay2 = await store.readSnapshot(day2Date)
+  assert.equal(Object.hasOwn(savedDay2.rates, 'zwg'), false)
+  assert.equal(savedDay2.quarantinedStreaks.zwg, 2)
 })
 
 test('atomic multi-date range backfill inserts historical gaps without moving latest.json backward', async () => {

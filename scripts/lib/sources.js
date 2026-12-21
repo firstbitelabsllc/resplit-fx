@@ -93,6 +93,21 @@ function quarantineGrossRateAnomalies({ candidateRates, priorTrustedSnapshot, ma
   }
 }
 
+/**
+ * Codes a published snapshot deliberately leaves out: named in its quarantine
+ * streaks and absent from its rates. Any other missing code is a fault, and so
+ * is a list that is over the limit or names a protected currency.
+ */
+function quarantineWithheldCodes({ rates, quarantinedStreaks } = {}) {
+  const codes = Object.entries(quarantinedStreaks || {})
+    .filter(([code, days]) => Number.isInteger(days) && days > 0 && !Object.hasOwn(rates || {}, code))
+    .map(([code]) => code)
+    .sort((left, right) => left.localeCompare(right))
+  const allowed = codes.length <= MAX_QUARANTINED_ANOMALIES &&
+    codes.every((code) => !PROTECTED_CORE_CURRENCIES.has(code))
+  return allowed ? codes : []
+}
+
 function assertCoverage(source, rates, minimum) {
   const count = Object.keys(rates).length
   if (count < minimum) {
@@ -315,6 +330,7 @@ module.exports = {
   FRANKFURTER_URL,
   normalizeRates,
   quarantineGrossRateAnomalies,
+  quarantineWithheldCodes,
   parseErApiDate,
   parseErApiSnapshot,
   parseFrankfurterSnapshot,
