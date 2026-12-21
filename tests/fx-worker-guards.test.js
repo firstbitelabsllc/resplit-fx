@@ -82,7 +82,7 @@ test('reconcile: createFetchJson applies default timeout and labels TimeoutError
   assert.ok(seenSignal instanceof AbortSignal)
 })
 
-test('reconcile: quarantines non-core anomaly on day 1 and escalates to error on consecutive day 2', async () => {
+test('reconcile: quarantines non-core anomaly on day 1 and withholds it with an error alert on consecutive day 2', async () => {
   const { fetchReconciledRates } = await import('../worker/src/fx-publish/reconcile.mjs')
   const priorRates = makeRates({ xaa: 10 })
   const anomalousRates = makeRates({ xaa: 35 }) // 3.5x jump on non-core code
@@ -115,27 +115,23 @@ test('reconcile: quarantines non-core anomaly on day 1 and escalates to error on
   assert.equal(day1.reconciliation.quarantinedAnomalies[0].code, 'xaa')
   assert.ok(day1Captures.some((c) => c.signal === 'fx_rate_anomaly_quarantined' && c.level === 'warn'))
 
-  // Day 2: prior coverage carries quarantinedStreaks: { xaa: 1 } -> escalates and throws!
+  // Day 2: a prior streak of 1 -> the currency is left out, not carried, and the alert is an error.
   const day2Captures = []
-  await assert.rejects(
-    () => fetchReconciledRates({
-      publishDate: '2026-11-10',
-      archive: {
-        listDates: () => ['2026-11-09'],
-        loadRecord: (d) => d === '2026-11-09'
-          ? { rates: priorRates, coverage: { quarantinedStreaks: { xaa: 1 } } }
-          : null,
-      },
-      fetchJson: makeFetch(),
-      capture: async (ev) => { day2Captures.push(ev) },
-    }),
-    (error) => {
-      assert.equal(error.code, 'FX_QUARANTINE_ESCALATED')
-      assert.match(error.message, /xaa \(day 2\)/)
-      return true
+  const day2 = await fetchReconciledRates({
+    publishDate: '2026-11-10',
+    archive: {
+      listDates: () => ['2026-11-09'],
+      loadRecord: (d) => d === '2026-11-09' ? { rates: priorRates } : null,
     },
-  )
-  assert.ok(day2Captures.some((c) => c.signal === 'fx_rate_quarantine_escalated' && c.level === 'error'))
+    priorQuarantinedStreaks: { xaa: 1 },
+    fetchJson: makeFetch(),
+    capture: async (ev) => { day2Captures.push(ev) },
+  })
+  assert.equal(Object.hasOwn(day2.rates, 'xaa'), false)
+  assert.equal(Object.keys(day2.rates).length, Object.keys(day1.rates).length - 1)
+  assert.equal(day2.reconciliation.quarantinedStreaks.xaa, 2)
+  const escalated = day2Captures.find((c) => c.signal === 'fx_rate_quarantine_escalated' && c.level === 'error')
+  assert.match(escalated.error.message, /xaa \(day 2\).*refusing silent carry-forward/)
 })
 
 test('fx-contract: enforces fetch timeout, rejects oversized content-length, and rejects malformed manifest', async () => {

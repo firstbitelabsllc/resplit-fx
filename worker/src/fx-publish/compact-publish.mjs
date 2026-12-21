@@ -37,6 +37,7 @@ const {
   PRIMARY_MIN_CURRENCIES,
   evaluateCrossSourceAgreement,
   findMissingCurrencyCodes,
+  quarantineWithheldCodes,
   normalizeRates,
   parseErApiSnapshot,
   parseFrankfurterSnapshot,
@@ -204,6 +205,13 @@ export function extractQuarantinedStreaks(snapshot) {
   return streaks
 }
 
+/** Quarantine streaks published on `date`; null when they cannot be read. */
+async function loadQuarantinedStreaks({ store, date }) {
+  if (!date) return {}
+  const snapshot = await store.readSnapshot(date).catch(() => null)
+  return snapshot ? extractQuarantinedStreaks(snapshot) : null
+}
+
 /**
  * Load the existing compact archive and its CAS ETags from `store`.
  * Returns an empty archive on cold start (when `archive-manifest.json` does not exist yet).
@@ -310,6 +318,7 @@ export async function buildCompactPackage({
   reconciliation = null,
   generatedAt,
   touchedYears = null,
+  quarantinedStreaks = reconciliation?.quarantinedStreaks,
 }) {
   const normalizedLatestRates = normalizeRates(latestRates)
   const snapshotDigests = {}
@@ -402,7 +411,12 @@ export async function buildCompactPackage({
   }
 
   const availableDates = enrichedSnapshots.map((snapshot) => snapshot.date)
-  const supportedCurrencies = Object.keys(normalizedLatestRates).sort()
+  // A withheld currency stays known, so /quote and /history keep serving its
+  // archived days instead of answering "Invalid currency code".
+  const supportedCurrencies = [
+    ...Object.keys(normalizedLatestRates),
+    ...quarantineWithheldCodes({ rates: normalizedLatestRates, quarantinedStreaks }),
+  ].sort()
   const incompleteDates = buildIncompleteDates(enrichedSnapshots, supportedCurrencies)
   const gapCount = computeGapCount(availableDates)
 
@@ -443,7 +457,7 @@ export async function buildCompactPackage({
     generatedAt,
     latestDate: dateToday,
     latestSha256,
-    currencyCount: supportedCurrencies.length,
+    currencyCount: Object.keys(normalizedLatestRates).length,
     historyDays: HISTORY_DAYS,
     availableSnapshotDates: availableDates,
     availableHistoryDates: historySnapshots.map((snapshot) => snapshot.date),
@@ -588,9 +602,15 @@ export async function validateCompactPackage({
   const sampleRate = computeExactCrossRate(snapshot.rates, fromCode, toCode)
   ensure(Number.isFinite(sampleRate) && sampleRate > 0, `invalid sample cross-rate ${fromCode}->${toCode}`)
 
+  const withheld = quarantineWithheldCodes(snapshot)
+  ensure(
+    withheld.every((code) => manifest.supportedCurrencies?.includes(code)),
+    `archive supportedCurrencies missing withheld currency: ${withheld.join(', ')}`
+  )
   if (snapshot.trustedCurrencyBaseline) {
     validateTrustedCurrencyBaseline({
       baseline: snapshot.trustedCurrencyBaseline,
+      withheld,
       candidateRates: snapshot.rates,
       snapshotDate: snapshot.date,
       priorSnapshot,
@@ -602,6 +622,7 @@ export async function validateCompactPackage({
   if (priorSnapshot) {
     const priorRequiredRates = Object.fromEntries(snapshotCurrencyCodes(priorSnapshot).map((code) => [code, 1]))
     const missingCodes = findMissingCurrencyCodes(snapshot.rates, priorRequiredRates)
+      .filter((code) => !withheld.includes(code))
     ensure(
       missingCodes.length === 0,
       `currency-set continuity: snapshot missing ${missingCodes.length} trusted ${missingCodes.length === 1 ? 'currency' : 'currencies'} vs ${priorSnapshot.date}: ${missingCodes.slice(0, 12).join(', ')}`
@@ -825,11 +846,7 @@ export async function runCompactDailyPublish({
     const carriedRecords = new Map(archive.listDates().map((date) => [date, archive.loadRecord(date)]))
     const priorDates = archive.listDates().filter((date) => date < publishDate)
     const priorDate = priorDates.length > 0 ? priorDates[priorDates.length - 1] : null
-    let priorQuarantinedStreaks = {}
-    if (priorDate) {
-      const priorFullSnapshot = await store.readSnapshot(priorDate).catch(() => null)
-      priorQuarantinedStreaks = extractQuarantinedStreaks(priorFullSnapshot)
-    }
+    const priorQuarantinedStreaks = await loadQuarantinedStreaks({ store, date: priorDate })
 
     let reconciled
     try {
@@ -1104,6 +1121,8 @@ export async function runCompactRangeBackfill({
     }
 
     const savedFetch = createSavedUpstreamFetchJson(day)
+    const priorDate = archive.listDates().filter((date) => date < day.date).at(-1) ?? null
+    const priorApplied = applied.find((item) => item.date === priorDate)
     const { rates, reconciliation } = await fetchReconciledRates({
       publishDate: day.date,
       now: day.generatedAt,
@@ -1112,6 +1131,9 @@ export async function runCompactRangeBackfill({
       capture,
       warn,
       log,
+      priorQuarantinedStreaks: priorApplied
+        ? extractQuarantinedStreaks(priorApplied.snapshotObject)
+        : await loadQuarantinedStreaks({ store, date: priorDate }),
     })
     const publicationDate = resolveArchiveDateForPublish({ publishDate: day.date, reconciliation })
     const normalizedRates = normalizeRates(rates)
@@ -1200,6 +1222,9 @@ export async function runCompactRangeBackfill({
     latestRates: latestRecord.rates,
     archiveSnapshots,
     reconciliation: latestApplied?.reconciliation ?? null,
+    quarantinedStreaks: latestApplied
+      ? latestApplied.reconciliation?.quarantinedStreaks
+      : (await store.readSnapshot(effectiveLatestDate))?.quarantinedStreaks,
     generatedAt,
     touchedYears: [...touchedYears],
   })
@@ -1436,6 +1461,7 @@ function createSavedUpstreamFetchJson(day) {
 
 function validateTrustedCurrencyBaseline({
   baseline,
+  withheld,
   candidateRates,
   snapshotDate,
   priorSnapshot,
@@ -1509,7 +1535,7 @@ function validateTrustedCurrencyBaseline({
   }
 
   const baselineRates = Object.fromEntries(normalizedBaselineCodes.map((code) => [code, 1]))
-  const missingCodes = findMissingCurrencyCodes(candidateRates, baselineRates)
+  const missingCodes = findMissingCurrencyCodes(candidateRates, baselineRates).filter((code) => !withheld.includes(code))
   ensure(
     missingCodes.length === 0,
     `trusted currency baseline: candidate missing ${missingCodes.length} pre-write trusted ${missingCodes.length === 1 ? 'currency' : 'currencies'}: ${missingCodes.slice(0, 12).join(', ')}`
