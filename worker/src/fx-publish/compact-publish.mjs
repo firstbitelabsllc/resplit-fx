@@ -51,9 +51,11 @@ const {
 const { computeExactCrossRate } = crossRate
 
 export const HISTORY_DAYS = 30
-export const SNAPSHOT_RETENTION_DAYS = 400
+// Five years. A trip whose receipts have no saved rate looks its rate up each time
+// it opens, so a dropped day turns that trip's total into today's rate (FBL-2180).
+export const SNAPSHOT_RETENTION_DAYS = 1830
 const MIN_ARCHIVE_DAYS = 365
-const MAX_ARCHIVE_DAYS = 400
+const MAX_ARCHIVE_DAYS = SNAPSHOT_RETENTION_DAYS
 const MAX_ARCHIVE_GAP_DAYS = 7
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
 
