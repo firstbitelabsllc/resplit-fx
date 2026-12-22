@@ -260,6 +260,27 @@ test('an unreadable day count withholds instead of restarting the carry-forward'
   assertWithheld(await world.publishOk('2026-12-04', { rates: { ZWG: BAD }, reader }), ['zwg'])
 })
 
+test('an unreadable day count keeps a withheld currency the upstream dropped: alerted, known and quotable', async () => {
+  const world = await newWorld()
+  const { buildFxQuoteResponse } = await modules()
+  await world.publishOk('2026-12-03', { rates: { ZWG: BAD } })
+  await world.publishOk('2026-12-04', { rates: { ZWG: BAD } })
+  for (const [date, unreadable] of [['2026-12-05', '2026-12-04'], ['2026-12-06', '2026-12-05']]) {
+    const reader = { ...world.store, readSnapshot: async (day, options) => {
+      if (day === unreadable) throw new Error('injected read failure')
+      return world.store.readSnapshot(day, options)
+    } }
+    const run = await world.publishOk(date, { omit: ['ZWG'], reader })
+    assertWithheld(run, ['zwg'])
+    assert.equal(run.snapshot.quarantinedAnomalies[0].priorRate, TRUSTED)
+  }
+  // A readable count carries on from there, and the archived days still answer.
+  assert.equal((await world.publishOk('2026-12-07', { omit: ['ZWG'] })).snapshot.quarantinedStreaks.zwg, 3)
+  const quote = await buildFxQuoteResponse({ from: 'ZWG', to: 'USD', date: '2026-12-01', store: world.store })
+  assert.equal(quote.resolutionKind, 'exact')
+  assert.equal((await world.publishOk('2026-12-08')).snapshot.rates.zwg, TRUSTED)
+})
+
 test('range backfill counts quarantine days across its own days and keeps withheld codes known', async () => {
   const world = await newWorld()
   const { runCompactRangeBackfill } = await modules()
