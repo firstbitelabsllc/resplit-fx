@@ -859,6 +859,7 @@ export async function runCompactDailyPublish({
         warn,
         log,
         priorQuarantinedStreaks,
+        knownCurrencies: baselineManifest?.supportedCurrencies,
         onMetadata: (metadata) => Object.assign(telemetry, metadata),
       })
     } catch (error) {
@@ -1134,6 +1135,7 @@ export async function runCompactRangeBackfill({
       priorQuarantinedStreaks: priorApplied
         ? extractQuarantinedStreaks(priorApplied.snapshotObject)
         : await loadQuarantinedStreaks({ store, date: priorDate }),
+      knownCurrencies: baselineManifest?.supportedCurrencies,
     })
     const publicationDate = resolveArchiveDateForPublish({ publishDate: day.date, reconciliation })
     const normalizedRates = normalizeRates(rates)

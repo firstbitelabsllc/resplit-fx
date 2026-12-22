@@ -185,6 +185,20 @@ function latestArchivedRate({ archive, beforeDate, code }) {
 }
 
 /**
+ * Known currencies the prior day already left out. The manifest's list is
+ * always read with the archive, so a day count that is unreadable or was never
+ * passed cannot make a left-out currency disappear without an alert. Each
+ * counts as one day, so it stays out. A currency with no earlier archived rate
+ * is new since then, not left out.
+ */
+function withheldOnPriorDay({ knownCurrencies, prior, archive }) {
+  const accounted = new Set(snapshotCurrencyCodes(prior))
+  return Object.fromEntries(knownCurrencies
+    .filter((code) => !accounted.has(code) && latestArchivedRate({ archive, beforeDate: prior.date, code }))
+    .map((code) => [code, 1]))
+}
+
+/**
  * One bad minor currency must not stop the rest, and its old rate must not be
  * repeated. The first day of a >2x move carries the prior rate, recorded and
  * warned. From the second day the currency is left out. It returns when the
@@ -195,8 +209,8 @@ function latestArchivedRate({ archive, beforeDate, code }) {
  * carried. A currency absent from the prior day is judged against its last
  * archived rate; otherwise a bad value would return as a new currency.
  */
-function quarantineRates({ rates: candidateRates, secondary, publishDate, archive, prior, priorStreaks }) {
-  const streaks = priorStreaks ?? {}
+function quarantineRates({ rates: candidateRates, secondary, publishDate, archive, prior, priorStreaks, knownCurrencies }) {
+  const streaks = { ...withheldOnPriorDay({ knownCurrencies, prior, archive }), ...priorStreaks }
   const secondaryRates = secondary && isSecondaryFresh(secondary.date, publishDate) ? secondary.rates : {}
   const secondaryDiff = (code, rate) => Object.hasOwn(secondaryRates, code)
     ? relativeDifference(rate, secondaryRates[code])
@@ -276,6 +290,8 @@ export async function fetchReconciledRates({
   warn = () => {},
   log = () => {},
   priorQuarantinedStreaks = {},
+  // `supportedCurrencies` from the published manifest.
+  knownCurrencies = [],
   onMetadata = () => {}
 }) {
   const priorTrustedSnapshot = loadPriorTrustedSnapshot({ archive, publishDate })
@@ -399,7 +415,8 @@ export async function fetchReconciledRates({
         publishDate,
         archive,
         prior: priorTrustedSnapshot,
-        priorStreaks: priorQuarantinedStreaks
+        priorStreaks: priorQuarantinedStreaks,
+        knownCurrencies
       })
     } catch (error) {
       if (error.code === 'FX_QUARANTINE_REFUSED') {
