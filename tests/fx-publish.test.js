@@ -656,3 +656,42 @@ test('migrateLegacyPagesToCompactStore migrates legacy Pages layout to R2 with 0
     global.fetch = originalFetch
   }
 })
+
+// FBL-2180: the store holds `days` earlier days, and the lira differs every day.
+async function publishAfter(days) {
+  const { runCompactDailyPublish } = await import('../worker/src/fx-publish/compact-publish.mjs')
+  const rates = normalizeRates(JSON.parse(ER_API_TEXT).rates)
+  const snapshots = Array.from({ length: days }, (_, index) => {
+    const offset = days - index
+    const date = new Date(Date.parse(PUBLISH_DATE) - offset * 86_400_000).toISOString().slice(0, 10)
+    return { date, rates: { ...rates, try: rates.try * (1 - offset / 10_000) } }
+  })
+  const { store } = await seedCompactStoreFromSnapshots(snapshots)
+  const result = await runCompactDailyPublish({
+    now: NOW,
+    fetchImpl: makeUpstreamFetch({ [ER_API_URL]: ER_API_TEXT, [FRANKFURTER_URL]: FRANKFURTER_TEXT }),
+    store,
+  })
+  assert.equal(result.status, 'published')
+  const { availableDates } = (await store.readManifest()).manifest
+  return { store, snapshots, availableDates }
+}
+
+test('FBL-2180: a publish keeps every day of an 18-month archive, and an old trip still converts at its own day', async () => {
+  const { buildFxQuoteResponse } = await import('../worker/src/fx-contract.mjs')
+  const { store, snapshots, availableDates } = await publishAfter(548)
+  assert.deepEqual(availableDates, [...snapshots.map(({ date }) => date), PUBLISH_DATE])
+
+  const quote = (to, date) => buildFxQuoteResponse({ from: 'TRY', to, date, store })
+  for (const { date, rates } of [snapshots[0], snapshots[148], snapshots[152]]) {
+    const home = await quote('USD', date)
+    assert.deepEqual([home.resolutionKind, home.resolvedDate, home.rate], ['exact', date, computeExactCrossRate(rates, 'try', 'usd')])
+    assert.equal((await quote('GBP', date)).resolutionKind, 'exact')
+    assert.deepEqual(await quote('USD', date), home)
+  }
+})
+
+test('FBL-2180: the archive stops growing at five years', async () => {
+  const { snapshots, availableDates } = await publishAfter(1830)
+  assert.deepEqual(availableDates, [...snapshots.slice(1).map(({ date }) => date), PUBLISH_DATE])
+})
