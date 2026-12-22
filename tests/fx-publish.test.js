@@ -712,9 +712,8 @@ function upstreamOn(date, lira) {
 
 test('FBL-2228: at ten years, nightly publishes drop exactly the oldest day and every kept day converts at its own rate', async (t) => {
   const { buildFxQuoteResponse } = await import('../worker/src/fx-contract.mjs')
-  const { runCompactDailyPublish, SNAPSHOT_RETENTION_DAYS } = await import('../worker/src/fx-publish/compact-publish.mjs')
-  assert.equal(SNAPSHOT_RETENTION_DAYS, 3653)
-  const days = tenYearsOfDays(normalizeRates(JSON.parse(ER_API_TEXT).rates), '2036-02-27', 3653)
+  const { runCompactDailyPublish } = await import('../worker/src/fx-publish/compact-publish.mjs')
+  const days = tenYearsOfDays(normalizeRates(JSON.parse(ER_API_TEXT).rates), '2036-02-27', 3655)
   const { bucket, store } = await seedCompactStoreFromSnapshots(days)
   const liraOn = new Map(days.map(({ date, rates }) => [date, rates.try]))
   const captures = []
@@ -731,7 +730,7 @@ test('FBL-2228: at ten years, nightly publishes drop exactly the oldest day and 
       capture: async (issue) => captures.push(issue.signal),
     })
     assert.equal(result.status, 'published')
-    const oldest = new Date(Date.parse(night) - 3652 * 86_400_000).toISOString().slice(0, 10)
+    const oldest = new Date(Date.parse(night) - 3654 * 86_400_000).toISOString().slice(0, 10)
     const { manifest } = await store.readManifest()
     assert.deepEqual(manifest.availableDates, [...liraOn.keys()].filter((date) => date >= oldest))
     assert.ok(bucket.putLog.length <= 8, `${bucket.putLog.length} writes`)
@@ -741,12 +740,14 @@ test('FBL-2228: at ten years, nightly publishes drop exactly the oldest day and 
 
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2036-03-02T12:00:00.000Z') })
   const quote = (date) => buildFxQuoteResponse({ from: 'EUR', to: 'TRY', date, store })
-  for (const date of ['2026-03-03', '2028-02-29', '2032-02-29', '2035-12-31', '2036-02-29']) {
+  // 2026-03-01 is the hardest receipt: three leap days before its tenth anniversary, which is still 1 March in the
+  // Americas when the 2 March rates are out.
+  for (const date of ['2026-03-01', '2028-02-29', '2032-02-29', '2035-12-31', '2036-02-29']) {
     const { resolutionKind, resolvedDate, rate } = await quote(date)
     assert.deepEqual([resolutionKind, resolvedDate, rate], ['exact', date, liraOn.get(date)])
   }
   // A day past ten years, and a missed night, are never passed off as exact.
-  assert.equal((await quote('2026-03-02')).resolutionKind, 'today_fallback')
+  assert.equal((await quote('2026-02-28')).resolutionKind, 'today_fallback')
   assert.deepEqual(((q) => [q.resolutionKind, q.resolvedDate])(await quote('2036-03-01')), ['prior_day_fallback', '2036-02-29'])
   for (const [key, { text }] of bucket.objects) assert.ok(text.length < 10 * 1024 * 1024, `${key} is ${text.length} bytes; the reader stops at 10 MiB`)
 })
