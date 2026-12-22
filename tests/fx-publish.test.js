@@ -691,7 +691,62 @@ test('FBL-2180: a publish keeps every day of an 18-month archive, and an old tri
   }
 })
 
-test('FBL-2180: the archive stops growing at five years', async () => {
-  const { snapshots, availableDates } = await publishAfter(1830)
-  assert.deepEqual(availableDates, [...snapshots.slice(1).map(({ date }) => date), PUBLISH_DATE])
+// FBL-2228: ten years of made-up days ending on `end`, with a gap a year, a leap day and a lira that differs every day.
+function tenYearsOfDays(rates, end, days) {
+  return Array.from({ length: days }, (_, index) => {
+    const offset = days - 1 - index
+    const date = new Date(Date.parse(end) - offset * 86_400_000).toISOString().slice(0, 10)
+    return { date, rates: { ...rates, try: rates.try * (1 - offset / 10_000) } }
+  }).filter(({ date }) => !date.endsWith('-08-03'))
+}
+
+// The upstream answers for a later night: the same tables, dated that day, with that day's lira.
+function upstreamOn(date, lira) {
+  const erApi = JSON.parse(ER_API_TEXT)
+  const seconds = Date.parse(date) / 1000
+  return {
+    [ER_API_URL]: JSON.stringify({ ...erApi, time_last_update_unix: seconds, time_last_update_utc: new Date(date).toUTCString(), rates: { ...erApi.rates, TRY: lira } }),
+    [FRANKFURTER_URL]: JSON.stringify({ ...JSON.parse(FRANKFURTER_TEXT), date, rates: { ...JSON.parse(FRANKFURTER_TEXT).rates, TRY: lira } }),
+  }
+}
+
+test('FBL-2228: at ten years, nightly publishes drop exactly the oldest day and every kept day converts at its own rate', async (t) => {
+  const { buildFxQuoteResponse } = await import('../worker/src/fx-contract.mjs')
+  const { runCompactDailyPublish, SNAPSHOT_RETENTION_DAYS } = await import('../worker/src/fx-publish/compact-publish.mjs')
+  assert.equal(SNAPSHOT_RETENTION_DAYS, 3653)
+  const days = tenYearsOfDays(normalizeRates(JSON.parse(ER_API_TEXT).rates), '2036-02-27', 3653)
+  const { bucket, store } = await seedCompactStoreFromSnapshots(days)
+  const liraOn = new Map(days.map(({ date, rates }) => [date, rates.try]))
+  const captures = []
+  // 1 March is skipped: a missed night must not cost any other day.
+  for (const [index, night] of ['2036-02-28', '2036-02-29', '2036-03-02'].entries()) {
+    const lira = liraOn.get('2036-02-27') * (1 + (index + 1) / 1000)
+    liraOn.set(night, lira)
+    bucket.putLog.length = 0
+    bucket.getLog.length = 0
+    const result = await runCompactDailyPublish({
+      now: new Date(`${night}T01:00:00.000Z`),
+      fetchImpl: makeUpstreamFetch(upstreamOn(night, lira)),
+      store,
+      capture: async (issue) => captures.push(issue.signal),
+    })
+    assert.equal(result.status, 'published')
+    const oldest = new Date(Date.parse(night) - 3652 * 86_400_000).toISOString().slice(0, 10)
+    const { manifest } = await store.readManifest()
+    assert.deepEqual(manifest.availableDates, [...liraOn.keys()].filter((date) => date >= oldest))
+    assert.ok(bucket.putLog.length <= 8, `${bucket.putLog.length} writes`)
+    assert.ok(bucket.getLog.length <= 20, `${bucket.getLog.length} reads`)
+  }
+  assert.deepEqual(captures.filter((signal) => signal !== 'history_window_shorter_than_30_days'), [])
+
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2036-03-02T12:00:00.000Z') })
+  const quote = (date) => buildFxQuoteResponse({ from: 'EUR', to: 'TRY', date, store })
+  for (const date of ['2026-03-03', '2028-02-29', '2032-02-29', '2035-12-31', '2036-02-29']) {
+    const { resolutionKind, resolvedDate, rate } = await quote(date)
+    assert.deepEqual([resolutionKind, resolvedDate, rate], ['exact', date, liraOn.get(date)])
+  }
+  // A day past ten years, and a missed night, are never passed off as exact.
+  assert.equal((await quote('2026-03-02')).resolutionKind, 'today_fallback')
+  assert.deepEqual(((q) => [q.resolutionKind, q.resolvedDate])(await quote('2036-03-01')), ['prior_day_fallback', '2036-02-29'])
+  for (const [key, { text }] of bucket.objects) assert.ok(text.length < 10 * 1024 * 1024, `${key} is ${text.length} bytes; the reader stops at 10 MiB`)
 })
