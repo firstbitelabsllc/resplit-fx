@@ -34,7 +34,14 @@ type HTTPDoer interface {
 // maxRatePayloadBytes caps how much of a provider response we read. The rate
 // tables are a few KiB; this guards against a hostile/buggy upstream streaming
 // unbounded bytes into memory inside a Cloud Run Job.
-const maxRatePayloadBytes = 1 << 20 // 1 MiB
+const (
+	maxRatePayloadBytes = 1 << 20 // 1 MiB
+	defaultHTTPTimeout  = 15 * time.Second
+)
+
+// defaultHTTPClient bounds outbound provider requests when callers pass nil,
+// avoiding http.DefaultClient's unbounded zero timeout.
+var defaultHTTPClient = &http.Client{Timeout: defaultHTTPTimeout}
 
 // --- open.er-api.com (Exchange Rate API) --------------------------------------
 
@@ -49,10 +56,10 @@ type ERAPISource struct {
 }
 
 // NewERAPISource builds an open.er-api.com source over the given doer. A nil
-// doer falls back to http.DefaultClient so callers can omit it in production.
+// doer falls back to a timeout-bounded HTTP client.
 func NewERAPISource(client HTTPDoer) *ERAPISource {
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient
 	}
 	return &ERAPISource{Client: client, URL: erAPIDefaultURL}
 }
@@ -112,7 +119,7 @@ type FrankfurterSource struct {
 // NewFrankfurterSource builds a frankfurter.app/ECB source over the given doer.
 func NewFrankfurterSource(client HTTPDoer) *FrankfurterSource {
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient
 	}
 	return &FrankfurterSource{Client: client, URL: frankfurterDefaultURL}
 }
@@ -167,7 +174,7 @@ func (s *FrankfurterSource) Fetch(ctx context.Context) (SourceSnapshot, error) {
 // empty body.
 func getJSON(ctx context.Context, client HTTPDoer, url string) ([]byte, error) {
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -183,9 +190,12 @@ func getJSON(ctx context.Context, client HTTPDoer, url string) ([]byte, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRatePayloadBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRatePayloadBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
+	}
+	if len(body) > maxRatePayloadBytes {
+		return nil, fmt.Errorf("response body exceeds %d byte limit", maxRatePayloadBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)

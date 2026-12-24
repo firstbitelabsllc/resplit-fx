@@ -158,5 +158,5 @@ func median(vals []float64) float64 {
 	if n%2 == 1 {
 		return sorted[mid]
 	}
-	return (sorted[mid-1] + sorted[mid]) / 2
+	return sorted[mid-1] + (sorted[mid]-sorted[mid-1])/2
 }

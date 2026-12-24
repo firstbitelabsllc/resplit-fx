@@ -555,6 +555,10 @@ func fetchAll(ctx context.Context, sources []Source) []SourceSnapshot {
 	results := make(chan fetchResult, len(sources))
 	for _, src := range sources {
 		go func(s Source) {
+			if s == nil {
+				results <- fetchResult{err: errors.New("fx: nil source")}
+				return
+			}
 			snap, err := s.Fetch(ctx)
 			results <- fetchResult{snap: snap, err: err}
 		}(src)

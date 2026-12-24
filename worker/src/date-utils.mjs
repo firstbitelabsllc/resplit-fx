@@ -30,6 +30,9 @@ export function normalizeISODate(value, label = 'date') {
  * @returns {string}
  */
 export function dateDaysBefore(dateString, days) {
+  if (!Number.isSafeInteger(days)) {
+    throw new Error(`Invalid days: ${days}`)
+  }
   const date = new Date(`${normalizeISODate(dateString)}T00:00:00Z`)
   date.setUTCDate(date.getUTCDate() - days)
   return date.toISOString().slice(0, 10)

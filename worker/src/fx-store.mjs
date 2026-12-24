@@ -12,6 +12,8 @@
 // All cross-rates (`to / from`) are computed deterministically at the Worker
 // edge via `scripts/lib/cross-rate.js` (0-ULP IEEE-754 parity with legacy files).
 
+import { normalizeISODate } from './date-utils.mjs'
+
 export const COMPACT_SCHEMA_VERSION = 2
 export const DEFAULT_FX_FETCH_TIMEOUT_MS = 10_000
 export const MAX_FX_JSON_BYTES = 10 * 1024 * 1024
@@ -23,7 +25,8 @@ export const MANIFEST_KEY = 'archive-manifest.json'
 export const META_KEY = 'meta.json'
 
 export function snapshotKey(date) {
-  return `snapshots/${date}.json`
+  const normalizedDate = normalizeISODate(date, 'snapshot date')
+  return `snapshots/${normalizedDate}.json`
 }
 
 export function yearKey(year, digestPrefix = null) {
@@ -204,10 +207,10 @@ export async function fetchTextBounded(
   }
 
   const contentLength = response.headers?.get?.('content-length')
-  if (contentLength !== null && contentLength !== undefined && contentLength !== '') {
-    const declaredBytes = Number(contentLength)
-    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
-      throw new Error(`Fetch payload too large: ${declaredBytes} bytes > ${maxBytes} (${url})`)
+  if (contentLength !== null && contentLength !== undefined) {
+    const trimmedLength = String(contentLength).trim()
+    if (/^\d+$/.test(trimmedLength) && BigInt(trimmedLength) > BigInt(maxBytes)) {
+      throw new Error(`Fetch payload too large: ${trimmedLength} bytes > ${maxBytes} (${url})`)
     }
   }
 
@@ -680,7 +683,10 @@ export function createCachedArchiveStore(
         const cacheKey = `${year}:${versionTag}`
         if (yearCache.has(cacheKey)) {
           stats.yearHits += 1
-          return yearCache.get(cacheKey)
+          const cached = yearCache.get(cacheKey)
+          yearCache.delete(cacheKey)
+          yearCache.set(cacheKey, cached)
+          return cached
         }
         stats.yearMisses += 1
         const loaded = await inner.readYear(year, options)

@@ -3,6 +3,7 @@
 // A failed primary fetch publishes nothing (no silent archive fallback).
 import sources from '../../../scripts/lib/sources.js'
 import snapshotCoverage from '../../../scripts/lib/snapshot-coverage.js'
+import { MAX_FX_JSON_BYTES } from '../fx-store.mjs'
 
 const toLowerSorted = sources.normalizeRates
 
@@ -149,14 +150,84 @@ export function buildTrustedCurrencyBaseline({ publishDate, priorSnapshot, sameD
 export const DEFAULT_UPSTREAM_FETCH_TIMEOUT_MS = 30_000
 export const MAX_CONSECUTIVE_QUARANTINE_DAYS = 2
 
-export function createFetchJson(fetchImpl, { defaultTimeoutMs = DEFAULT_UPSTREAM_FETCH_TIMEOUT_MS } = {}) {
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+
+export function createFetchJson(
+  fetchImpl,
+  {
+    defaultTimeoutMs = DEFAULT_UPSTREAM_FETCH_TIMEOUT_MS,
+    maxBytes = MAX_FX_JSON_BYTES,
+  } = {}
+) {
+  const effectiveMaxBytes = Number.isSafeInteger(maxBytes) && maxBytes > 0
+    ? maxBytes
+    : MAX_FX_JSON_BYTES
+
   return async function fetchJSON(url, timeoutMs = defaultTimeoutMs) {
     const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
       ? timeoutMs
       : defaultTimeoutMs
-    let response
     try {
-      response = await fetchImpl(url, { signal: AbortSignal.timeout(effectiveTimeoutMs) })
+      const response = await fetchImpl(url, { signal: AbortSignal.timeout(effectiveTimeoutMs) })
+      if (!response.ok) {
+        const error = new Error(`${url} returned HTTP ${response.status}`)
+        error.status = response.status
+        throw error
+      }
+
+      const contentLength = response.headers?.get?.('content-length')
+      if (contentLength !== null && contentLength !== undefined) {
+        const trimmedLength = String(contentLength).trim()
+        if (/^\d+$/.test(trimmedLength) && BigInt(trimmedLength) > BigInt(effectiveMaxBytes)) {
+          throw new Error(`Fetch payload too large: ${trimmedLength} bytes > ${effectiveMaxBytes} (${url})`)
+        }
+      }
+
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader()
+        const chunks = []
+        let total = 0
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            const chunk = value instanceof Uint8Array
+              ? value
+              : new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength)
+            total += chunk.byteLength
+            if (total > effectiveMaxBytes) {
+              try {
+                await reader.cancel('fx_payload_too_large')
+              } catch {
+                // Best-effort transport cancellation; still reject deterministically.
+              }
+              throw new Error(`Fetch payload too large: ${total} bytes > ${effectiveMaxBytes} (${url})`)
+            }
+            chunks.push(chunk)
+          }
+        } finally {
+          reader.releaseLock()
+        }
+        const bytes = new Uint8Array(total)
+        let offset = 0
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        return JSON.parse(textDecoder.decode(bytes))
+      }
+
+      if (typeof response.text === 'function') {
+        const text = await response.text()
+        const byteLength = textEncoder.encode(text).byteLength
+        if (byteLength > effectiveMaxBytes) {
+          throw new Error(`Fetch payload too large: ${byteLength} bytes > ${effectiveMaxBytes} (${url})`)
+        }
+        return JSON.parse(text)
+      }
+
+      return await response.json()
     } catch (error) {
       if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
         const timeoutError = new Error(`${url} timed out after ${effectiveTimeoutMs}ms`)
@@ -165,12 +236,6 @@ export function createFetchJson(fetchImpl, { defaultTimeoutMs = DEFAULT_UPSTREAM
       }
       throw error
     }
-    if (!response.ok) {
-      const error = new Error(`${url} returned HTTP ${response.status}`)
-      error.status = response.status
-      throw error
-    }
-    return response.json()
   }
 }
 

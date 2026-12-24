@@ -176,8 +176,8 @@ export function createHandler({
 
     async fetch(request, env) {
       const url = new URL(request.url)
-      const secret = env.PUBLISH_TRIGGER_SECRET
-      if (!secret || url.pathname !== '/run' || request.method !== 'POST') {
+      const secret = typeof env?.PUBLISH_TRIGGER_SECRET === 'string' ? env.PUBLISH_TRIGGER_SECRET : ''
+      if (!secret || secret.trim().length === 0 || url.pathname !== '/run' || request.method !== 'POST') {
         return notFound()
       }
       if (!(await secretMatches(request.headers.get('authorization'), `Bearer ${secret}`))) {

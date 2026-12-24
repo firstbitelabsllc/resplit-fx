@@ -26,18 +26,24 @@ function computeExactCrossRate(rates, from, to) {
 
   if (fromKey === toKey) return 1
   if (fromKey === 'eur') {
+    if (!Object.hasOwn(rates, toKey)) return null
     const rate = rates[toKey]
     return isValidPositiveRate(rate) ? rate : null
   }
   if (toKey === 'eur') {
+    if (!Object.hasOwn(rates, fromKey)) return null
     const rate = rates[fromKey]
-    return isValidPositiveRate(rate) ? 1 / rate : null
+    if (!isValidPositiveRate(rate)) return null
+    const inverse = 1 / rate
+    return isValidPositiveRate(inverse) ? inverse : null
   }
 
+  if (!Object.hasOwn(rates, fromKey) || !Object.hasOwn(rates, toKey)) return null
   const fromRate = rates[fromKey]
   const toRate = rates[toKey]
   if (!isValidPositiveRate(fromRate) || !isValidPositiveRate(toRate)) return null
-  return toRate / fromRate
+  const cross = toRate / fromRate
+  return isValidPositiveRate(cross) ? cross : null
 }
 
 /**
@@ -66,14 +72,18 @@ function computeExactCrossRates(fromRate, rates, fromCode = null) {
   for (const [toCode, toRate] of Object.entries(rates)) {
     if (!isValidPositiveRate(toRate)) continue
     const normalizedTo = toCode.toLowerCase()
+    let computed
     if (normalizedFrom && normalizedFrom === normalizedTo) {
-      output[toCode] = 1
+      computed = 1
     } else if (normalizedFrom === 'eur') {
-      output[toCode] = toRate
+      computed = toRate
     } else if (normalizedTo === 'eur') {
-      output[toCode] = 1 / fromRate
+      computed = 1 / fromRate
     } else {
-      output[toCode] = toRate / fromRate
+      computed = toRate / fromRate
+    }
+    if (isValidPositiveRate(computed)) {
+      output[toCode] = computed
     }
   }
   return output

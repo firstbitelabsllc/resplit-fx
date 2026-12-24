@@ -1,7 +1,9 @@
 import {
   buildFxHistoryResponse,
   buildFxQuoteResponse,
+  DAY_MS,
   MAX_FX_HISTORY_RANGE_DAYS,
+  normalizeCurrencyCode,
 } from './fx-contract.mjs'
 import {
   dateDaysBefore,
@@ -220,15 +222,7 @@ function lagDays(anchorDate, candidateDate) {
 
   const anchorTime = Date.parse(`${normalizedAnchorDate}T00:00:00Z`)
   const candidateTime = Date.parse(`${normalizedCandidateDate}T00:00:00Z`)
-  return Math.round((anchorTime - candidateTime) / 86_400_000)
-}
-
-function normalizeCurrencyCode(value) {
-  const normalized = value.trim().toUpperCase()
-  if (!/^[A-Z]{3}$/.test(normalized)) {
-    throw new Error(`Invalid currency code: ${value}`)
-  }
-  return normalized
+  return Math.round((anchorTime - candidateTime) / DAY_MS)
 }
 
 function normalizeAnchorDate(value) {
