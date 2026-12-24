@@ -120,3 +120,32 @@ func TestCloudTraceContextWithoutSpanIDAndWriteBeforeWriteHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestMiddlewareTrimsCorrelationAndCloudTraceWhitespace(t *testing.T) {
+	const validTrace = "0123456789abcdef0123456789abcdef"
+	var logs bytes.Buffer
+	handler := Middleware(slog.New(slog.NewJSONHandler(&logs, nil)))(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.test/health", nil)
+	req.Header.Set(HeaderRequestID, "  req-trimmed-42  ")
+	req.Header.Set(headerCloudTrace, "  "+validTrace+"/987;o=1  ")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(HeaderRequestID); got != "req-trimmed-42" {
+		t.Fatalf("X-Request-Id = %q, want %q", got, "req-trimmed-42")
+	}
+	if got := rec.Header().Get(HeaderTraceID); got != "req-trimmed-42" {
+		t.Fatalf("X-Resplit-Trace-Id = %q, want %q", got, "req-trimmed-42")
+	}
+
+	var event map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &event); err != nil {
+		t.Fatalf("unmarshal log: %v", err)
+	}
+	if got, _ := event["logging.googleapis.com/trace"].(string); got != validTrace {
+		t.Fatalf("trace = %q, want %q", got, validTrace)
+	}
+}

@@ -13,8 +13,8 @@ const { computeExactCrossRate } = crossRate
 
 const DEFAULT_ASSET_BASE_URL = 'https://fx-archive.resplit.app'
 const DEFAULT_STORAGE_FORMAT = 'compact'
-const DAY_MS = 86_400_000
 
+export const DAY_MS = 86_400_000
 export const MAX_FX_HISTORY_RANGE_DAYS = 366
 export { DEFAULT_FX_FETCH_TIMEOUT_MS, MAX_FX_JSON_BYTES }
 
@@ -578,7 +578,10 @@ function assertHistoryRangeWithinLimit(start, end) {
   }
 }
 
-function normalizeCurrencyCode(value) {
+export function normalizeCurrencyCode(value) {
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid currency code: ${value}`)
+  }
   const normalized = value.trim().toUpperCase()
   if (!/^[A-Z]{3}$/.test(normalized)) {
     throw new Error(`Invalid currency code: ${value}`)

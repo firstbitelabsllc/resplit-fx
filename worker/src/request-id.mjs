@@ -11,6 +11,7 @@ const CORRELATION_ID_PATTERN = /^[A-Za-z0-9._:-]+$/
  */
 export function isValidCorrelationId(value) {
   return (
+    typeof value === 'string' &&
     value.length > 0 &&
     value.length <= MAX_CORRELATION_ID_LENGTH &&
     CORRELATION_ID_PATTERN.test(value)

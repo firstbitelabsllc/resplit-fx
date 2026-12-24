@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -26,7 +27,7 @@ var cloudTracePattern = regexp.MustCompile(`^[a-fA-F0-9]{32}$`)
 
 func requestID(r *http.Request) string {
 	for _, header := range []string{HeaderTraceID, HeaderRequestID} {
-		if value := r.Header.Get(header); correlationIDPattern.MatchString(value) {
+		if value := strings.TrimSpace(r.Header.Get(header)); correlationIDPattern.MatchString(value) {
 			return value
 		}
 	}
@@ -177,10 +178,10 @@ func Middleware(base *slog.Logger) func(http.Handler) http.Handler {
 // traceID extracts the Cloud Trace id (the portion before '/' or ';') from the
 // X-Cloud-Trace-Context header.
 func traceID(r *http.Request) string {
-	raw := r.Header.Get(headerCloudTrace)
+	raw := strings.TrimSpace(r.Header.Get(headerCloudTrace))
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '/' || raw[i] == ';' {
-			raw = raw[:i]
+			raw = strings.TrimSpace(raw[:i])
 			break
 		}
 	}
