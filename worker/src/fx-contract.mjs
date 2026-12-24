@@ -333,9 +333,13 @@ export async function buildFxHistoryResponse({
   assertValidManifest(manifest)
   assertManifestSupportsCurrencyCodes(manifest, fromCode, toCode)
   const requestedDates = enumerateDates(normalizedStart, normalizedEnd)
-  const availableDates = manifest.availableDates.filter(
-    dateValue => dateValue >= normalizedStart && dateValue <= normalizedEnd
-  )
+  const availableDates = [
+    ...new Set(
+      manifest.availableDates.filter(
+        dateValue => dateValue >= normalizedStart && dateValue <= normalizedEnd
+      )
+    ),
+  ].sort((lhs, rhs) => lhs.localeCompare(rhs))
   const years = [...new Set(availableDates.map(dateValue => dateValue.slice(0, 4)))]
   const yearPayloads = await Promise.all(
     years.map(async year => {

@@ -43,6 +43,8 @@ paths:
                 environment: production
                 release: resplit-fx
                 timestamp: "2026-05-30T12:00:00Z"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
 
   /quote:
     get:
@@ -84,6 +86,8 @@ paths:
                 warning: null
         "400":
           $ref: "#/components/responses/InvalidQuery"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
         "502":
           $ref: "#/components/responses/Upstream"
 
@@ -122,6 +126,8 @@ paths:
                 $ref: "#/components/schemas/History"
         "400":
           $ref: "#/components/responses/InvalidQuery"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
         "502":
           $ref: "#/components/responses/Upstream"
 
@@ -146,11 +152,11 @@ paths:
         - name: days
           in: query
           required: false
-          description: Trailing window size in days (1-365). Defaults to 30.
+          description: Trailing window size in days (1-366). Defaults to 30.
           schema:
             type: integer
             minimum: 1
-            maximum: 365
+            maximum: 366
       responses:
         "200":
           description: Pair coverage and freshness diagnostics report.
@@ -166,6 +172,8 @@ paths:
                 $ref: "#/components/schemas/Coverage"
         "400":
           $ref: "#/components/responses/InvalidQuery"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
         "502":
           $ref: "#/components/responses/Upstream"
 
@@ -212,6 +220,22 @@ components:
           example:
             error: NOT_FOUND
             message: "Route not found"
+            requestId: "req_abc123"
+    MethodNotAllowed:
+      description: HTTP method is not allowed for this route.
+      headers:
+        Allow:
+          description: Allowed HTTP methods for the route.
+          schema:
+            type: string
+            example: "GET, HEAD"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: METHOD_NOT_ALLOWED
+            message: "Expected GET or HEAD"
             requestId: "req_abc123"
     Upstream:
       description: Static archive or upstream dependency failed.
