@@ -186,10 +186,40 @@ function handleHealth(request, env) {
   })
 }
 
+function rejectDisallowedMethod(request, allowedMethods, requestId) {
+  if (allowedMethods.includes(request.method)) {
+    return null
+  }
+  return errorResponse(
+    'METHOD_NOT_ALLOWED',
+    `Expected ${allowedMethods.join(' or ')}`,
+    405,
+    requestId,
+    {
+      'Cache-Control': 'no-store',
+      Allow: allowedMethods.join(', '),
+    }
+  )
+}
+
+function finalizeReadResponse(request, response) {
+  if (request.method !== 'HEAD') {
+    return response
+  }
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  })
+}
+
 async function handleQuote(request, env) {
   const startedAt = performance.now()
   const url = new URL(request.url)
   const requestId = resolveRequestId(request)
+  const methodError = rejectDisallowedMethod(request, ['GET', 'HEAD'], requestId)
+  if (methodError) return methodError
+
   const from = url.searchParams.get('from')
   const to = url.searchParams.get('to')
   const date = url.searchParams.get('date')
@@ -204,13 +234,13 @@ async function handleQuote(request, env) {
   }, env)
 
   if (!from || !to || !date) {
-    return errorResponse(
+    return finalizeReadResponse(request, errorResponse(
       'INVALID_QUERY',
       'Expected from, to, and date query params',
       400,
       requestId,
       { 'Cache-Control': 'no-store' }
-    )
+    ))
   }
 
   try {
@@ -247,18 +277,18 @@ async function handleQuote(request, env) {
       stale: response.resolvedDate < response.requestedDate,
       duration_ms: Math.round(performance.now() - startedAt),
     }, env)
-    return withFallbackLeg(jsonResponse(response, {
+    return withFallbackLeg(finalizeReadResponse(request, jsonResponse(response, {
       requestId,
       headers: {
         'Cache-Control': QUOTE_HISTORY_CACHE_CONTROL,
       },
-    }), response.resolutionKind)
+    })), response.resolutionKind)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (message.startsWith('Invalid ')) {
-      return errorResponse('INVALID_QUERY', message, 400, requestId, {
+      return finalizeReadResponse(request, errorResponse('INVALID_QUERY', message, 400, requestId, {
         'Cache-Control': 'no-store',
-      })
+      }))
     }
 
     await runMonitoringBestEffort(() => captureFxRouteFailure(error, {
@@ -269,15 +299,18 @@ async function handleQuote(request, env) {
       to,
       requestedDate: date,
     }, env), false)
-    return errorResponse('FX_QUOTE_FAILED', message, 502, requestId, {
+    return finalizeReadResponse(request, errorResponse('FX_QUOTE_FAILED', message, 502, requestId, {
       'Cache-Control': 'no-store',
-    })
+    }))
   }
 }
 
 async function handleHistory(request, env) {
   const url = new URL(request.url)
   const requestId = resolveRequestId(request)
+  const methodError = rejectDisallowedMethod(request, ['GET', 'HEAD'], requestId)
+  if (methodError) return methodError
+
   const from = url.searchParams.get('from')
   const to = url.searchParams.get('to')
   const start = url.searchParams.get('start')
@@ -294,13 +327,13 @@ async function handleHistory(request, env) {
   }, env)
 
   if (!from || !to || !start || !end) {
-    return errorResponse(
+    return finalizeReadResponse(request, errorResponse(
       'INVALID_QUERY',
       'Expected from, to, start, and end query params',
       400,
       requestId,
       { 'Cache-Control': 'no-store' }
-    )
+    ))
   }
 
   try {
@@ -311,18 +344,18 @@ async function handleHistory(request, env) {
       end,
       ...resolveFxStoreOptions(env),
     })
-    return jsonResponse(response, {
+    return finalizeReadResponse(request, jsonResponse(response, {
       requestId,
       headers: {
         'Cache-Control': QUOTE_HISTORY_CACHE_CONTROL,
       },
-    })
+    }))
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (message.startsWith('Invalid ')) {
-      return errorResponse('INVALID_QUERY', message, 400, requestId, {
+      return finalizeReadResponse(request, errorResponse('INVALID_QUERY', message, 400, requestId, {
         'Cache-Control': 'no-store',
-      })
+      }))
     }
 
     await runMonitoringBestEffort(() => captureFxRouteFailure(error, {
@@ -334,15 +367,18 @@ async function handleHistory(request, env) {
       start,
       end,
     }, env), false)
-    return errorResponse('FX_HISTORY_FAILED', message, 502, requestId, {
+    return finalizeReadResponse(request, errorResponse('FX_HISTORY_FAILED', message, 502, requestId, {
       'Cache-Control': 'no-store',
-    })
+    }))
   }
 }
 
 async function handleCoverage(request, env) {
   const url = new URL(request.url)
   const requestId = resolveRequestId(request)
+  const methodError = rejectDisallowedMethod(request, ['GET', 'HEAD'], requestId)
+  if (methodError) return methodError
+
   const rawFrom = url.searchParams.get('from') ?? 'AED'
   const rawTo = url.searchParams.get('to') ?? 'USD'
   const rawAnchorDate = url.searchParams.get('anchorDate') ?? undefined
@@ -397,21 +433,21 @@ async function handleCoverage(request, env) {
       }, env)
     }
 
-    return jsonResponse(report, {
+    return finalizeReadResponse(request, jsonResponse(report, {
       requestId,
       headers: {
         'Cache-Control': 'no-store',
       },
-    })
+    }))
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     const line = '[FX_DIAGNOSTICS] step=error error_class=FxCoverageException error_code=FX_COVERAGE_FAILED'
 
     if (message.startsWith('Invalid ') || message.startsWith('No history points available')) {
       writeConsoleBestEffort('warn', line)
-      return errorResponse('INVALID_QUERY', message, 400, requestId, {
+      return finalizeReadResponse(request, errorResponse('INVALID_QUERY', message, 400, requestId, {
         'Cache-Control': 'no-store',
-      })
+      }))
     }
 
     writeConsoleBestEffort('error', line)
@@ -423,14 +459,16 @@ async function handleCoverage(request, env) {
       requestedDays: rawDays,
       requestId,
     }, env), false)
-    return errorResponse('FX_DIAGNOSTICS_FAILED', message, 502, requestId, {
+    return finalizeReadResponse(request, errorResponse('FX_DIAGNOSTICS_FAILED', message, 502, requestId, {
       'Cache-Control': 'no-store',
-    })
+    }))
   }
 }
 
 async function handleFxCanary(request, env) {
   const requestId = resolveRequestId(request)
+  const methodError = rejectDisallowedMethod(request, ['GET', 'POST'], requestId)
+  if (methodError) return methodError
 
   if (!isAuthorizedCronRequest(request, env)) {
     writeConsoleBestEffort('warn', '[FX_CANARY] status=401 unauthorized')

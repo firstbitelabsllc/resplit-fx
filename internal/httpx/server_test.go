@@ -82,3 +82,41 @@ func TestRequestCorrelationAndPrivateCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestCloudTraceContextWithoutSpanIDAndWriteBeforeWriteHeader(t *testing.T) {
+	const validTrace = "0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		name   string
+		header string
+		want   string
+	}{
+		{"with span and options", validTrace + "/123456;o=1", validTrace},
+		{"without span id", validTrace + ";o=1", validTrace},
+		{"bare 32-hex", validTrace, validTrace},
+		{"invalid trace", "not-a-valid-trace;o=1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			handler := Middleware(slog.New(slog.NewJSONHandler(&logs, nil)))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("ok"))
+				w.WriteHeader(http.StatusTeapot)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "http://example.test/health", nil)
+			req.Header.Set(headerCloudTrace, tc.header)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			var event map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &event); err != nil {
+				t.Fatalf("unmarshal log: %v", err)
+			}
+			gotTrace, _ := event["logging.googleapis.com/trace"].(string)
+			if gotTrace != tc.want {
+				t.Fatalf("trace = %q, want %q", gotTrace, tc.want)
+			}
+			if event["status"] != float64(http.StatusOK) {
+				t.Fatalf("status = %v, want 200 after Write-before-WriteHeader", event["status"])
+			}
+		})
+	}
+}

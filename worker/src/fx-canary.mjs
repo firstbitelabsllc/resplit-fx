@@ -258,14 +258,28 @@ export async function runFxCanary({
   }
 }
 
+const textEncoder = new TextEncoder()
+
+function constantTimeStringEqual(provided, expected) {
+  const left = textEncoder.encode(provided)
+  const right = textEncoder.encode(expected)
+  const maxLen = Math.max(left.length, right.length)
+  let diff = left.length ^ right.length
+  for (let index = 0; index < maxLen; index += 1) {
+    diff |= (left[index] ?? 0) ^ (right[index] ?? 0)
+  }
+  return diff === 0
+}
+
 /**
  * @param {Request} request
  * @param {{ CRON_SECRET?: string }} env
  */
 export function isAuthorizedCronRequest(request, env) {
-  const secret = env.CRON_SECRET
-  if (!secret) return false
+  const secret = typeof env?.CRON_SECRET === 'string' ? env.CRON_SECRET : ''
+  if (!secret || secret.trim().length === 0) return false
 
   const authorization = request.headers.get('authorization')
-  return authorization === `Bearer ${secret}`
+  if (typeof authorization !== 'string' || authorization.length === 0) return false
+  return constantTimeStringEqual(authorization, `Bearer ${secret}`)
 }

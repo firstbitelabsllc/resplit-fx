@@ -174,12 +174,12 @@ func Middleware(base *slog.Logger) func(http.Handler) http.Handler {
 	}
 }
 
-// traceID extracts the Cloud Trace id (the portion before '/') from the
+// traceID extracts the Cloud Trace id (the portion before '/' or ';') from the
 // X-Cloud-Trace-Context header.
 func traceID(r *http.Request) string {
 	raw := r.Header.Get(headerCloudTrace)
 	for i := 0; i < len(raw); i++ {
-		if raw[i] == '/' {
+		if raw[i] == '/' || raw[i] == ';' {
 			raw = raw[:i]
 			break
 		}
