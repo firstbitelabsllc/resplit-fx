@@ -1,5 +1,5 @@
 // Off-the-fork compact daily FX publisher, atomic range backfill, and
-// legacy-Pages-to-R2 migrator (FBL-1968).
+// legacy-Pages-to-R2 migrator.
 //
 // Replaces the legacy 1,471-file / ~53 MB fork-era Pages blast with compact
 // EUR-base objects in R2 using an Iceberg-style linearizable commit protocol:
@@ -51,10 +51,10 @@ const {
 const { computeExactCrossRate } = crossRate
 
 export const HISTORY_DAYS = 30
-// Ten years (FBL-2228): up to 3,653 days from a receipt to its tenth anniversary, plus the
+// Ten years: up to 3,653 days from a receipt to its tenth anniversary, plus the
 // receipt's own day, plus one because that evening in the Americas is already the next UTC
 // day here. The same number as resplit's archive-window.js. A trip whose receipts have no saved rate looks its rate up each time
-// it opens, so a dropped day turns that trip's total into today's rate (FBL-2180).
+// it opens, so a dropped day turns that trip's total into today's rate.
 export const SNAPSHOT_RETENTION_DAYS = 3655
 const MIN_ARCHIVE_DAYS = 365
 const MAX_ARCHIVE_DAYS = SNAPSHOT_RETENTION_DAYS

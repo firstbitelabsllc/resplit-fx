@@ -1,4 +1,4 @@
-// Canonical storage boundary for Resplit FX (FBL-1968).
+// Canonical storage boundary for Resplit FX.
 //
 // Decouples FX reads and daily/backfill writes from the legacy 1,471-file
 // fork-era Pages layout. The canonical `compact-v2` layout stores ONLY:

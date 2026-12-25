@@ -1,4 +1,4 @@
-// FBL-2140: one bad minor currency must not stop the other rates, and no wrong
+// One bad minor currency must not stop the other rates, and no wrong
 // or unmarked stale rate may be published. Replays whole days through the real
 // compact publisher into an in-memory store, then reads them back through the
 // gateway. No live network or store.
