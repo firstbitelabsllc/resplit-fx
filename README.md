@@ -111,6 +111,39 @@ npm ci
 npm test
 ```
 
+### Run the gateway locally
+
+Use Node.js 22. The gateway reads from R2, and a new local R2 bucket is empty,
+so run the publisher once to fill it. Everything stays in `.wrangler/` on your
+machine; no Cloudflare account is needed.
+
+```bash
+npm ci
+npx wrangler dev -c wrangler.fx-publish.jsonc --port 8792
+```
+
+In a second terminal, trigger one publish, then stop the publisher with Ctrl+C:
+
+```bash
+curl http://127.0.0.1:8792/cdn-cgi/local/scheduled
+```
+
+Start the gateway:
+
+```bash
+npx wrangler dev --port 8791
+```
+
+Then ask it for a rate from the second terminal:
+
+```bash
+curl "http://127.0.0.1:8791/quote?from=USD&to=EUR&date=$(date -u +%F)"
+```
+
+The local archive holds only the day you published, so earlier dates return that
+day's rate marked `today_fallback`. A `502` with `FX archive manifest unavailable`
+means nothing has been published locally yet.
+
 ### Dry-Run Migration Check Against a Legacy Archive
 
 ```bash
