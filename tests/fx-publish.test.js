@@ -1,6 +1,6 @@
 // Canonical compact-v2 R2 publisher, edge cross-rate 0-ULP parity, 47-case
 // fx-rs oracle parity, CAS atomicity, anomaly quarantine, atomic range backfill,
-// and legacy-to-R2 migration test suite (FBL-1968).
+// and legacy-to-R2 migration test suite.
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -657,7 +657,7 @@ test('migrateLegacyPagesToCompactStore migrates legacy Pages layout to R2 with 0
   }
 })
 
-// FBL-2180: the store holds `days` earlier days, and the lira differs every day.
+// The store holds `days` earlier days, and the lira differs every day.
 async function publishAfter(days) {
   const { runCompactDailyPublish } = await import('../worker/src/fx-publish/compact-publish.mjs')
   const rates = normalizeRates(JSON.parse(ER_API_TEXT).rates)
@@ -677,7 +677,7 @@ async function publishAfter(days) {
   return { store, snapshots, availableDates }
 }
 
-test('FBL-2180: a publish keeps every day of an 18-month archive, and an old trip still converts at its own day', async () => {
+test('A publish keeps every day of an 18-month archive, and an old trip still converts at its own day', async () => {
   const { buildFxQuoteResponse } = await import('../worker/src/fx-contract.mjs')
   const { store, snapshots, availableDates } = await publishAfter(548)
   assert.deepEqual(availableDates, [...snapshots.map(({ date }) => date), PUBLISH_DATE])
@@ -691,7 +691,7 @@ test('FBL-2180: a publish keeps every day of an 18-month archive, and an old tri
   }
 })
 
-// FBL-2228: ten years of made-up days ending on `end`, with a gap a year, a leap day and a lira that differs every day.
+// Ten years of made-up days ending on `end`, with a gap a year, a leap day and a lira that differs every day.
 function tenYearsOfDays(rates, end, days) {
   return Array.from({ length: days }, (_, index) => {
     const offset = days - 1 - index
@@ -710,7 +710,7 @@ function upstreamOn(date, lira) {
   }
 }
 
-test('FBL-2228: at ten years, nightly publishes drop exactly the oldest day and every kept day converts at its own rate', async (t) => {
+test('At ten years, nightly publishes drop exactly the oldest day and every kept day converts at its own rate', async (t) => {
   const { buildFxQuoteResponse } = await import('../worker/src/fx-contract.mjs')
   const { runCompactDailyPublish } = await import('../worker/src/fx-publish/compact-publish.mjs')
   const days = tenYearsOfDays(normalizeRates(JSON.parse(ER_API_TEXT).rates), '2036-02-27', 3655)
