@@ -38,24 +38,24 @@ Run a read-only dry run first to verify every archived snapshot and 0-ULP parity
 node scripts/fx-migrate-to-r2.mjs --legacy-base https://resplit-currency-api.pages.dev
 ```
 
-Stage the verified compact object tree to a temporary directory and upload to R2 in linearizable commit order (immutable `snapshots/*` and `archive-years/YYYY.<sha16>.json` first, `archive-manifest.json` as the atomic commit point, then derived aliases `archive-years/YYYY.json`, `meta.json`, and `latest.json` last):
+Stage the verified compact object tree to a temporary directory and upload to R2 in linearizable commit order (immutable `snapshots/*` and `archive-years/YYYY.<sha16>.json` first, `archive-manifest.json` as the atomic commit point, then derived aliases `archive-years/YYYY.json`, `meta.json`, and `latest.json` last). Keep `--remote` on every `wrangler r2 object put` call; Wrangler writes to local simulated R2 storage by default and still reports upload success:
 
 ```bash
 STAGE=$(mktemp -d)
 node scripts/fx-migrate-to-r2.mjs --legacy-base https://resplit-currency-api.pages.dev --out-dir "$STAGE"
 
 for f in "$STAGE"/snapshots/*.json; do
-  npx wrangler r2 object put "resplit-fx-archive/snapshots/$(basename "$f")" --file "$f" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=31536000, immutable"
+  npx wrangler r2 object put "resplit-fx-archive/snapshots/$(basename "$f")" --remote --file "$f" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=31536000, immutable"
 done
 for f in "$STAGE"/archive-years/*.*.json; do
-  npx wrangler r2 object put "resplit-fx-archive/archive-years/$(basename "$f")" --file "$f" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=31536000, immutable"
+  npx wrangler r2 object put "resplit-fx-archive/archive-years/$(basename "$f")" --remote --file "$f" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=31536000, immutable"
 done
-npx wrangler r2 object put resplit-fx-archive/archive-manifest.json --file "$STAGE/archive-manifest.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=60, stale-while-revalidate=86400"
+npx wrangler r2 object put resplit-fx-archive/archive-manifest.json --remote --file "$STAGE/archive-manifest.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=60, stale-while-revalidate=86400"
 for f in "$STAGE"/archive-years/[0-9][0-9][0-9][0-9].json; do
-  npx wrangler r2 object put "resplit-fx-archive/archive-years/$(basename "$f")" --file "$f" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
+  npx wrangler r2 object put "resplit-fx-archive/archive-years/$(basename "$f")" --remote --file "$f" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
 done
-npx wrangler r2 object put resplit-fx-archive/meta.json --file "$STAGE/meta.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
-npx wrangler r2 object put resplit-fx-archive/latest.json --file "$STAGE/latest.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
+npx wrangler r2 object put resplit-fx-archive/meta.json --remote --file "$STAGE/meta.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
+npx wrangler r2 object put resplit-fx-archive/latest.json --remote --file "$STAGE/latest.json" --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300, stale-while-revalidate=86400"
 rm -rf "$STAGE"
 ```
 
