@@ -38,7 +38,9 @@ Run a read-only dry run first to verify every archived snapshot and 0-ULP parity
 node scripts/fx-migrate-to-r2.mjs --legacy-base https://resplit-currency-api.pages.dev
 ```
 
-Stage the verified compact object tree to a temporary directory and upload to R2 in linearizable commit order (immutable `snapshots/*` and `archive-years/YYYY.<sha16>.json` first, `archive-manifest.json` as the atomic commit point, then derived aliases `archive-years/YYYY.json`, `meta.json`, and `latest.json` last). Keep `--remote` on every `wrangler r2 object put` call; Wrangler writes to local simulated R2 storage by default and still reports upload success:
+Stage the verified compact object tree to a temporary directory and upload to R2 in linearizable commit order (immutable `snapshots/*` and `archive-years/YYYY.<sha16>.json` first, `archive-manifest.json` as the atomic commit point, then derived aliases `archive-years/YYYY.json`, `meta.json`, and `latest.json` last). Keep `--remote` on every `wrangler r2 object put` call; Wrangler writes to local simulated R2 storage by default and still reports upload success.
+
+> **Warning:** The initial seed for `resplit-fx-archive` was already completed on 2026-12-21 and the daily compact publisher writes to it. Do not run these commands against that bucket again, because they replace `archive-manifest.json`, `latest.json`, and live rates; see the [Rollback Plan](#rollback-plan) to restore an earlier state. For a brand-new empty bucket, run this block once only after the read-only dry run and with the publisher stopped.
 
 ```bash
 STAGE=$(mktemp -d)
