@@ -117,3 +117,7 @@ node scripts/fx-migrate-to-r2.mjs --legacy-base https://resplit-currency-api.pag
 ## License
 
 Released under the [MIT License](LICENSE).
+
+### Upstream rate data terms
+
+Daily publishing uses [Frankfurter v2](https://api.frankfurter.dev/v2/rates) blended rates (never `expand=providers` or per-provider bank feeds, and never `open.er-api.com`). Per [frankfurter.dev/license](https://frankfurter.dev/license/) (checked 2026-12-31), Frankfurter software is MIT-licensed, blended rates are Frankfurter's own calculation provided as-is without warranty, and underlying central-bank provider terms still apply where published. Optional attribution: `Exchange rates: Frankfurter (frankfurter.dev)`. Obtaining contractual commercial redistribution rights or warranty requires a separate paid licensed FX provider decision.
