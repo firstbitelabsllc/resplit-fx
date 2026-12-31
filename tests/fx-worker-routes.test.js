@@ -618,7 +618,7 @@ test('rejecting telemetry cannot replace typed correlated FX route failures', as
             new Request(routeCase.url, {
               headers: { 'x-resplit-trace-id': requestId },
             }),
-            { SENTRY_DSN: 'https://worker@example.ingest.sentry.io/1' }
+            { ASSET_BASE_URL: 'https://example-assets.dev', SENTRY_DSN: 'https://worker@example.ingest.sentry.io/1' }
           )
 
           assert.equal(response.status, 502)

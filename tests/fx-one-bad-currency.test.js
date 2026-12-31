@@ -8,12 +8,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'fx-publish')
-const ER_API_URL = 'https://open.er-api.com/v6/latest/EUR'
-const FRANKFURTER_URL = 'https://api.frankfurter.app/latest?base=EUR'
+const { ER_API_URL, FRANKFURTER_URL, PROTECTED_CORE_CURRENCIES, REFUSE_TOLERANCE, normalizeRates } = require('../scripts/lib/sources')
 const ER_API = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'er-api-2026-11-11.json'), 'utf8'))
-const FRANKFURTER = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'frankfurter-2026-11-11.json'), 'utf8'))
-
-const { PROTECTED_CORE_CURRENCIES, REFUSE_TOLERANCE, normalizeRates } = require('../scripts/lib/sources')
 
 // The published 2026-12-02 value and the bad value upstream sent from 2026-12-03.
 const TRUSTED = 28.9555
@@ -21,6 +17,19 @@ const BAD = 2
 const LAST_GOOD_DATE = '2026-12-02'
 const NORMAL = { ...ER_API.rates, ZWG: TRUSTED, ZWL: TRUSTED }
 const CODE_COUNT = Object.keys(NORMAL).length
+
+function frankfurterV2Rows(date, ratesObj) {
+  return JSON.stringify(
+    Object.entries(ratesObj)
+      .filter(([code]) => code.toUpperCase() !== 'EUR')
+      .map(([code, rate]) => ({
+        date,
+        base: 'EUR',
+        quote: code.toUpperCase(),
+        rate,
+      }))
+  )
+}
 
 async function modules() {
   const [store, compact, contract, diagnostics] = await Promise.all([
@@ -38,14 +47,22 @@ async function newWorld() {
   const store = createR2ArchiveStore(createMemoryR2Bucket())
   const world = {
     store,
-    async publish(date, { rates = {}, omit = [], secondary = {}, reader = store } = {}) {
+    async publish(date, { rates = {}, omit = [], secondary = null, reader = store } = {}) {
       const upstream = Object.fromEntries(Object.entries({ ...NORMAL, ...rates }).filter(([code]) => !omit.includes(code)))
       const captures = []
       const routes = {
-        [ER_API_URL]: JSON.stringify({ ...ER_API, time_last_update_utc: new Date(`${date}T00:02:32Z`).toUTCString(), rates: upstream })
+        [FRANKFURTER_URL]: frankfurterV2Rows(date, upstream)
       }
       if (secondary) {
-        routes[FRANKFURTER_URL] = JSON.stringify({ ...FRANKFURTER, date, rates: { ...FRANKFURTER.rates, ...secondary } })
+        // Private er-api transition cross-check fixture: core rates plus any explicit overrides.
+        const secRates = Object.fromEntries(
+          Object.entries(NORMAL).filter(([code]) => PROTECTED_CORE_CURRENCIES.has(code.toLowerCase()))
+        )
+        routes[ER_API_URL] = JSON.stringify({
+          ...ER_API,
+          time_last_update_utc: new Date(`${date}T00:02:32Z`).toUTCString(),
+          rates: { ...secRates, ...secondary }
+        })
       }
       let result = null
       let error = null
@@ -56,6 +73,7 @@ async function newWorld() {
             ? new Response(routes[String(url)], { status: 200 })
             : new Response('unavailable', { status: 503 }),
           store: reader,
+          enablePrivateErApiCheck: Boolean(secondary),
           requireFullArchiveSpan: false,
           capture: async (issue) => { captures.push(issue) }
         })
@@ -151,11 +169,6 @@ test('(a) clients see an earlier dated rate marked as a fallback, never a zero, 
 })
 
 test('(b) a lasting revaluation of a minor stays out and alerts every day while the second source does not list it', async () => {
-  assert.deepEqual(
-    Object.keys(FRANKFURTER.rates).filter((code) => !PROTECTED_CORE_CURRENCIES.has(code.toLowerCase())),
-    [],
-    'the recorded second source lists no minor currency, so it cannot confirm one today'
-  )
   const world = await newWorld()
   await world.publishOk('2026-12-03', { rates: { ZWG: 90 } })
   for (const [index, date] of ['2026-12-04', '2026-12-05', '2026-12-06', '2026-12-07'].entries()) {
@@ -197,7 +210,7 @@ test('(c) a bad major currency refuses the whole table, alone or beside a withhe
   const beside = await world.publish('2026-12-05', { rates: { ZWG: BAD, JPY: NORMAL.JPY * 3 }, secondary: null })
   assert.match(beside.error?.message, /jpy/)
   const missing = await world.publish('2026-12-05', { rates: { ZWG: BAD }, omit: ['JPY'] })
-  assert.match(missing.error?.message, /missing 1 trusted currency.*jpy/)
+  assert.match(missing.error?.message, /missing required picker currency.*jpy|missing 1 trusted currency.*jpy/i)
   assert.equal(await world.latestDate(), '2026-12-04')
 })
 
@@ -287,8 +300,7 @@ test('range backfill counts quarantine days across its own days and keeps withhe
   const saved = (date, rates) => ({
     date,
     generatedAt: new Date(`${date}T01:00:00Z`),
-    erApiText: JSON.stringify({ ...ER_API, time_last_update_utc: new Date(`${date}T00:02:32Z`).toUTCString(), rates: { ...NORMAL, ...rates } }),
-    frankfurterText: JSON.stringify({ ...FRANKFURTER, date })
+    frankfurterText: frankfurterV2Rows(date, { ...NORMAL, ...rates })
   })
   await runCompactRangeBackfill({
     days: ['2026-12-03', '2026-12-04', '2026-12-06'].map((date) => saved(date, { ZWG: BAD })),

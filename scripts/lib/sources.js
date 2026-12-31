@@ -1,23 +1,37 @@
 'use strict'
 
-// The publisher remains full-table and primary-authoritative. Frankfurter is an
-// independent tripwire only; it must never silently replace ~166 currencies
-// with its much smaller ECB set.
-const PRIMARY_MIN_CURRENCIES = 100
-const SECONDARY_MIN_CURRENCIES = 20
+// Frankfurter v2 blended rates are the sole authoritative published source.
+// Per-provider bank figures (`expand=providers`) and open.er-api.com values
+// are never published; er-api may only be compared privately during transition.
+const APP_PICKER_CURRENCIES = Object.freeze([
+  'aed', 'ars', 'aud', 'bdt', 'bhd', 'brl', 'cad', 'chf', 'clp', 'cny',
+  'cop', 'czk', 'dkk', 'egp', 'eur', 'gbp', 'hkd', 'huf', 'idr', 'ils',
+  'inr', 'isk', 'jpy', 'krw', 'kwd', 'lkr', 'mad', 'mxn', 'myr', 'nok',
+  'nzd', 'omr', 'pen', 'php', 'pkr', 'pln', 'qar', 'ron', 'sar', 'sek',
+  'sgd', 'thb', 'try', 'twd', 'usd', 'vnd', 'zar'
+])
+const FRANKFURTER_SOURCE_ID = 'frankfurter-v2'
+const FRANKFURTER_V2_QUOTES = APP_PICKER_CURRENCIES
+  .filter((code) => code !== 'eur')
+  .map((code) => code.toUpperCase())
+  .join(',')
+
+const PRIMARY_MIN_CURRENCIES = APP_PICKER_CURRENCIES.length
+const SECONDARY_MIN_CURRENCIES = APP_PICKER_CURRENCIES.length
 const PRIMARY_MAX_RATE_AGE_HOURS = 0
+const PRIMARY_STALE_REFUSE_AGE_HOURS = 96
 const SECONDARY_MAX_RATE_AGE_HOURS = 96
 const WARN_TOLERANCE = 0.005
 const LAGGED_SECONDARY_WARN_TOLERANCE = 0.02
 const REFUSE_TOLERANCE = 0.05
 const BASE_SELF_RATE_EPSILON = 1e-9
-const PROTECTED_CORE_CURRENCIES = Object.freeze(new Set([
-  'eur', 'usd', 'gbp', 'jpy', 'cad', 'aud', 'chf', 'cny', 'hkd', 'sgd', 'krw', 'thb', 'twd', 'mxn', 'brl', 'inr', 'aed', 'myr', 'vnd', 'php', 'idr', 'nzd', 'sek', 'nok', 'dkk', 'pln', 'czk', 'huf', 'try', 'zar', 'ils', 'sar', 'qar', 'clp', 'cop', 'pen', 'ars', 'ron', 'bgn', 'isk', 'hrk'
-]))
+// Every currency in the app picker is protected: a missing, zero, negative, or
+// >2x jumping rate in any picker currency refuses publishing for the day.
+const PROTECTED_CORE_CURRENCIES = Object.freeze(new Set(APP_PICKER_CURRENCIES))
 const MAX_QUARANTINED_ANOMALIES = 3
 
 const ER_API_URL = 'https://open.er-api.com/v6/latest/EUR'
-const FRANKFURTER_URL = 'https://api.frankfurter.app/latest?base=EUR'
+const FRANKFURTER_URL = `https://api.frankfurter.dev/v2/rates?base=EUR&quotes=${FRANKFURTER_V2_QUOTES}`
 
 function isIsoDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
@@ -160,25 +174,127 @@ function parseErApiSnapshot(data, { minCurrencies = PRIMARY_MIN_CURRENCIES } = {
   }
 }
 
-function parseFrankfurterSnapshot(data, { minCurrencies = SECONDARY_MIN_CURRENCIES } = {}) {
-  if (String(data?.base || '').toUpperCase() !== 'EUR') {
-    throw new Error(`frankfurter: unexpected base "${data?.base || 'missing'}", want EUR`)
+function assertFrankfurterBlendedUrl(url) {
+  let parsed
+  try {
+    parsed = new URL(String(url))
+  } catch {
+    throw new Error(`frankfurter-v2: invalid URL "${url}"`)
   }
-  if (!isIsoDate(data?.date)) {
-    throw new Error('frankfurter: missing or invalid update date')
+  if (parsed.searchParams.has('expand')) {
+    throw new Error('frankfurter-v2: expand parameter is forbidden; only blended rates may be published')
+  }
+  if (/\/providers(?:\/|$)/i.test(parsed.pathname)) {
+    throw new Error('frankfurter-v2: provider endpoint is forbidden; only blended rates may be published')
+  }
+}
+
+function parseStrictPositiveRate(value) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : null
+  }
+  if (typeof value === 'string' && DECIMAL_TEXT.test(value.trim())) {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  }
+  return null
+}
+
+function parseFrankfurterSnapshot(data, {
+  minCurrencies = PRIMARY_MIN_CURRENCIES,
+  requiredCurrencies = APP_PICKER_CURRENCIES
+} = {}) {
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new Error('frankfurter-v2: expected non-empty array of blended rate rows')
   }
 
-  const rates = normalizeRates(data?.rates)
-  rates.eur = 1
-  assertCoverage('frankfurter', rates, minCurrencies)
-  return { source: 'frankfurter', date: data.date, rates }
+  const rawRates = {}
+  const datesByCode = {}
+  for (const row of data) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new Error('frankfurter-v2: malformed rate row')
+    }
+    if (Object.hasOwn(row, 'providers') || Object.hasOwn(row, 'provider')) {
+      throw new Error('frankfurter-v2: per-provider rate data is forbidden; only blended rates may be published')
+    }
+    if (String(row.base || '').toUpperCase() !== 'EUR') {
+      throw new Error(`frankfurter-v2: unexpected base "${row.base || 'missing'}", want EUR`)
+    }
+    if (!isIsoDate(row.date)) {
+      throw new Error(`frankfurter-v2: missing or invalid update date "${row.date || 'missing'}"`)
+    }
+    if (typeof row.quote !== 'string' || !/^[A-Za-z]{3}$/.test(row.quote.trim())) {
+      throw new Error(`frankfurter-v2: invalid quote currency "${row.quote}"`)
+    }
+    const quote = row.quote.trim().toLowerCase()
+    if (Object.hasOwn(rawRates, quote)) {
+      throw new Error(`frankfurter-v2: duplicate quote currency "${quote}"`)
+    }
+    const rate = parseStrictPositiveRate(row.rate)
+    if (rate === null) {
+      throw new Error(`frankfurter-v2: invalid non-positive rate for ${quote.toUpperCase()}: ${JSON.stringify(row.rate)}`)
+    }
+    if (quote === 'eur') {
+      if (Math.abs(rate - 1) > BASE_SELF_RATE_EPSILON) {
+        throw new Error(`frankfurter-v2: EUR self-rate must equal 1, got ${rate}`)
+      }
+      rawRates.eur = 1
+      continue
+    }
+    rawRates[quote] = rate
+    datesByCode[quote] = row.date
+  }
+
+  rawRates.eur = 1
+  const rates = Object.fromEntries(
+    Object.entries(rawRates).sort(([left], [right]) => left.localeCompare(right))
+  )
+
+  assertEurSelfRate(FRANKFURTER_SOURCE_ID, rates)
+  assertCoverage(FRANKFURTER_SOURCE_ID, rates, minCurrencies)
+
+  if (Array.isArray(requiredCurrencies) && requiredCurrencies.length > 0) {
+    const missingPicker = requiredCurrencies
+      .map((code) => String(code).toLowerCase())
+      .filter((code) => !Object.hasOwn(rates, code))
+      .sort((left, right) => left.localeCompare(right))
+    if (missingPicker.length > 0) {
+      throw new Error(
+        `frankfurter-v2: missing required picker currency(ies): ${missingPicker.join(', ')}`
+      )
+    }
+  }
+
+  const nonEurEntries = Object.entries(datesByCode)
+  if (nonEurEntries.length === 0) {
+    throw new Error('frankfurter-v2: empty non-base rate table')
+  }
+  let minDate = nonEurEntries[0][1]
+  let maxDate = nonEurEntries[0][1]
+  for (const [, date] of nonEurEntries) {
+    if (date < minDate) minDate = date
+    if (date > maxDate) maxDate = date
+  }
+  const laggedCurrencies = nonEurEntries
+    .filter(([, date]) => date < maxDate)
+    .map(([code]) => code)
+    .sort((left, right) => left.localeCompare(right))
+
+  return {
+    source: FRANKFURTER_SOURCE_ID,
+    date: minDate,
+    upstreamDate: minDate,
+    maxUpstreamDate: maxDate,
+    laggedCurrencies,
+    rates
+  }
 }
 
 async function fetchErApiSnapshot({
   fetchJson,
   url = ER_API_URL,
   timeoutMs = 30_000,
-  minCurrencies = PRIMARY_MIN_CURRENCIES
+  minCurrencies = SECONDARY_MIN_CURRENCIES
 }) {
   const data = await fetchJson(url, timeoutMs)
   return parseErApiSnapshot(data, { minCurrencies })
@@ -188,10 +304,12 @@ async function fetchFrankfurterSnapshot({
   fetchJson,
   url = FRANKFURTER_URL,
   timeoutMs = 15_000,
-  minCurrencies = SECONDARY_MIN_CURRENCIES
+  minCurrencies = PRIMARY_MIN_CURRENCIES,
+  requiredCurrencies = APP_PICKER_CURRENCIES
 }) {
+  assertFrankfurterBlendedUrl(url)
   const data = await fetchJson(url, timeoutMs)
-  return parseFrankfurterSnapshot(data, { minCurrencies })
+  return parseFrankfurterSnapshot(data, { minCurrencies, requiredCurrencies })
 }
 
 function snapshotAgeHours(sourceDate, publishDate) {
@@ -273,9 +391,11 @@ function buildAgreement(primary, secondary) {
 }
 
 function buildReconciliation({ primary, secondary, publishDate }) {
-  const sources = []
-  if (primary) sources.push(describeSource(primary, publishDate, isPrimaryFresh))
-  if (secondary) sources.push(describeSource(secondary, publishDate, isSecondaryFresh))
+  // Only the authoritative blended primary (Frankfurter v2) is published.
+  // Any secondary (e.g. private er-api transition check) is kept strictly
+  // private in `privateComparison` and never published or substituted.
+  const publishedSources = []
+  if (primary) publishedSources.push(describeSource(primary, publishDate, isPrimaryFresh))
   const primaryFresh = primary && isPrimaryFresh(primary.date, publishDate)
   const secondaryFresh = secondary && isSecondaryFresh(secondary.date, publishDate)
 
@@ -284,9 +404,11 @@ function buildReconciliation({ primary, secondary, publishDate }) {
     reconciliation: {
       publishedSource: primary?.source || null,
       publishedDate: primary?.date || null,
+      upstreamDate: primary?.upstreamDate ?? primary?.date ?? null,
       stale: primary ? !primaryFresh : false,
-      sources,
-      agreement: primary && secondaryFresh ? buildAgreement(primary, secondary) : null
+      sources: publishedSources,
+      agreement: null,
+      privateComparison: primary && secondaryFresh ? buildAgreement(primary, secondary) : null
     }
   }
 }
@@ -316,9 +438,13 @@ function evaluateCrossSourceAgreement(agreement, {
 }
 
 module.exports = {
+  APP_PICKER_CURRENCIES,
+  FRANKFURTER_SOURCE_ID,
+  FRANKFURTER_V2_QUOTES,
   PRIMARY_MIN_CURRENCIES,
   SECONDARY_MIN_CURRENCIES,
   PRIMARY_MAX_RATE_AGE_HOURS,
+  PRIMARY_STALE_REFUSE_AGE_HOURS,
   SECONDARY_MAX_RATE_AGE_HOURS,
   WARN_TOLERANCE,
   LAGGED_SECONDARY_WARN_TOLERANCE,
@@ -328,6 +454,7 @@ module.exports = {
   MAX_QUARANTINED_ANOMALIES,
   ER_API_URL,
   FRANKFURTER_URL,
+  assertFrankfurterBlendedUrl,
   normalizeRates,
   quarantineGrossRateAnomalies,
   quarantineWithheldCodes,

@@ -1,6 +1,7 @@
 // Upstream fetch and reconciliation for the Cloudflare daily FX publisher.
 // Reuses scripts/lib/sources.js and scripts/lib/snapshot-coverage.js directly.
-// A failed primary fetch publishes nothing (no silent archive fallback).
+// Frankfurter v2 blended rates are the sole authoritative published source.
+// A failed or stale primary fetch publishes nothing (no quiet fallback to er-api).
 import sources from '../../../scripts/lib/sources.js'
 import snapshotCoverage from '../../../scripts/lib/snapshot-coverage.js'
 import { MAX_FX_JSON_BYTES } from '../fx-store.mjs'
@@ -8,9 +9,12 @@ import { MAX_FX_JSON_BYTES } from '../fx-store.mjs'
 const toLowerSorted = sources.normalizeRates
 
 const {
+  APP_PICKER_CURRENCIES,
+  FRANKFURTER_SOURCE_ID,
   ER_API_URL,
   FRANKFURTER_URL,
   PRIMARY_MIN_CURRENCIES,
+  PRIMARY_STALE_REFUSE_AGE_HOURS,
   SECONDARY_MIN_CURRENCIES,
   BASE_SELF_RATE_EPSILON,
   MAX_QUARANTINED_ANOMALIES,
@@ -30,10 +34,11 @@ const {
 const { snapshotCurrencyCodes } = snapshotCoverage
 
 /**
- * Typed signal that the primary er-api snapshot parsed cleanly (valid schema,
- * EUR self-rate, full currency count) but is still dated before `publishDate`.
- * Only the daily publisher treats this as `waiting_for_upstream`; backfill and
- * any other caller keep refusing it as an error.
+ * Typed signal that the primary Frankfurter v2 snapshot parsed cleanly (valid
+ * blended schema, EUR=1, all 47 picker currencies) but at least one required
+ * currency is still dated before `publishDate` (e.g. before today's release or
+ * weekend/holiday lag). Never relabels rates to `publishDate`. Only the daily
+ * publisher treats this as `waiting_for_upstream`; backfill refuses it.
  */
 export class UpstreamNotReadyError extends Error {
   constructor({
@@ -42,9 +47,13 @@ export class UpstreamNotReadyError extends Error {
     upstreamDate,
     upstreamLastUpdateUtc = null,
     upstreamNextUpdateUtc = null,
-    upstreamAgeHours = null
+    upstreamAgeHours = null,
+    laggedCurrencies = []
   }) {
-    super(`Primary FX source ${source} is dated ${upstreamDate} (waiting for ${publishDate})`)
+    const laggedNote = Array.isArray(laggedCurrencies) && laggedCurrencies.length > 0
+      ? ` (lagged: ${laggedCurrencies.join(', ')})`
+      : ''
+    super(`Primary FX source ${source} is dated ${upstreamDate} (waiting for ${publishDate})${laggedNote}`)
     this.name = 'UpstreamNotReadyError'
     this.code = 'UPSTREAM_NOT_READY'
     this.publishDate = publishDate
@@ -53,6 +62,7 @@ export class UpstreamNotReadyError extends Error {
     this.upstreamLastUpdateUtc = upstreamLastUpdateUtc
     this.upstreamNextUpdateUtc = upstreamNextUpdateUtc
     this.upstreamAgeHours = upstreamAgeHours
+    this.laggedCurrencies = laggedCurrencies
   }
 }
 
@@ -85,8 +95,8 @@ export function normalizeTrustedSnapshotRates(rates, { label, minimumCurrencies 
   return normalized
 }
 
-/** Mirrors loadPriorTrustedSnapshotFromArchive. */
-export function loadPriorTrustedSnapshot({ archive, publishDate }) {
+/** Loads the latest archived day before `publishDate`. */
+export function loadPriorTrustedSnapshot({ archive, publishDate, publishedSource = null }) {
   const priorDates = archive.listDates().filter((date) => date < publishDate)
   const date = priorDates[priorDates.length - 1]
   if (!date) return null
@@ -97,25 +107,39 @@ export function loadPriorTrustedSnapshot({ archive, publishDate }) {
   const rates = normalizeTrustedSnapshotRates(record.rates, {
     label: `Latest prior trusted FX snapshot ${date}`
   })
-  return { date, rates, coverage: record.coverage }
+  return {
+    date,
+    rates,
+    coverage: record.coverage,
+    publishedSource: publishedSource ?? record.publishedSource ?? null
+  }
 }
 
 /**
- * The GitHub publisher read a same-day snapshot from git HEAD. Here the
- * equivalent trusted boundary is a same-day record already present in the
- * published archive (a rerun after production went live). Absent otherwise.
+ * Loads an already-committed same-day record from the archive (a rerun after
+ * production went live). Absent otherwise.
  */
-export function loadSameDayPublishedSnapshot({ archive, publishDate }) {
+export function loadSameDayPublishedSnapshot({ archive, publishDate, publishedSource = null }) {
   const record = archive.loadRecord(publishDate)
   if (!record) return null
   const rates = normalizeTrustedSnapshotRates(record.rates, {
     label: `Published same-day FX snapshot ${publishDate}`
   })
-  return { date: publishDate, rates }
+  return {
+    date: publishDate,
+    rates,
+    publishedSource: publishedSource ?? record.publishedSource ?? null
+  }
 }
 
-export function buildTrustedCurrencyBaseline({ publishDate, priorSnapshot, sameDayCommittedSnapshot }) {
+export function buildTrustedCurrencyBaseline({
+  publishDate,
+  priorSnapshot,
+  sameDayCommittedSnapshot,
+  primarySource = FRANKFURTER_SOURCE_ID
+}) {
   const baselineSources = []
+  const pickerSet = new Set(APP_PICKER_CURRENCIES)
   if (priorSnapshot) {
     if (!(priorSnapshot.date < publishDate)) {
       throw new Error(`Prior trusted FX snapshot ${priorSnapshot.date} is not before ${publishDate}`)
@@ -123,10 +147,19 @@ export function buildTrustedCurrencyBaseline({ publishDate, priorSnapshot, sameD
     const rates = normalizeTrustedSnapshotRates(priorSnapshot.rates, {
       label: `Prior trusted FX snapshot ${priorSnapshot.date}`
     })
+    const allPriorCodes = snapshotCurrencyCodes({ rates, coverage: priorSnapshot.coverage })
+    // Across a source switch (e.g. legacy 164-currency er-api archive ->
+    // 47-currency Frankfurter v2), enforce full 47-currency picker continuity
+    // without blocking on legacy er-api-only codes. Once on the same source,
+    // enforce the prior snapshot's full currency set.
+    const sameSource = priorSnapshot.publishedSource === primarySource
+    const currencyCodes = sameSource
+      ? allPriorCodes
+      : allPriorCodes.filter((code) => pickerSet.has(code))
     baselineSources.push({
       kind: 'latest_prior_archive',
       date: priorSnapshot.date,
-      currencyCodes: snapshotCurrencyCodes({ rates, coverage: priorSnapshot.coverage })
+      currencyCodes
     })
   }
   if (sameDayCommittedSnapshot) {
@@ -136,14 +169,21 @@ export function buildTrustedCurrencyBaseline({ publishDate, priorSnapshot, sameD
     const rates = normalizeTrustedSnapshotRates(sameDayCommittedSnapshot.rates, {
       label: `Committed same-day FX snapshot ${publishDate}`
     })
+    const allSameDayCodes = Object.keys(rates).sort()
+    const sameSource = sameDayCommittedSnapshot.publishedSource === primarySource
+    const currencyCodes = sameSource
+      ? allSameDayCodes
+      : allSameDayCodes.filter((code) => pickerSet.has(code))
     baselineSources.push({
       kind: 'same_day_committed_archive',
       date: publishDate,
-      currencyCodes: Object.keys(rates).sort()
+      currencyCodes
     })
   }
-  const currencyCodes = [...new Set(baselineSources.flatMap((source) => source.currencyCodes))]
-    .sort((left, right) => left.localeCompare(right))
+  const currencyCodes = [...new Set([
+    ...APP_PICKER_CURRENCIES,
+    ...baselineSources.flatMap((source) => source.currencyCodes)
+  ])].sort((left, right) => left.localeCompare(right))
   return { sources: baselineSources, currencyCodes }
 }
 
@@ -345,7 +385,7 @@ function quarantineRates({ rates: candidateRates, secondary, publishDate, archiv
   return { rates, anomalies, streaks: nextStreaks, carried, withheld }
 }
 
-/** Mirrors currscript.js fetchReconciledRates with the archive fallback disabled. */
+/** Fetches and validates Frankfurter v2 blended rates (no quiet er-api fallback). */
 export async function fetchReconciledRates({
   publishDate,
   now = null,
@@ -355,28 +395,40 @@ export async function fetchReconciledRates({
   warn = () => {},
   log = () => {},
   priorQuarantinedStreaks = {},
+  priorPublishedSource = null,
+  sameDayPublishedSource = null,
   // `supportedCurrencies` from the published manifest.
   knownCurrencies = [],
+  enablePrivateErApiCheck = false,
   onMetadata = () => {}
 }) {
-  const priorTrustedSnapshot = loadPriorTrustedSnapshot({ archive, publishDate })
-  const sameDayCommittedSnapshot = loadSameDayPublishedSnapshot({ archive, publishDate })
+  const priorTrustedSnapshot = loadPriorTrustedSnapshot({
+    archive,
+    publishDate,
+    publishedSource: priorPublishedSource
+  })
+  const sameDayCommittedSnapshot = loadSameDayPublishedSnapshot({
+    archive,
+    publishDate,
+    publishedSource: sameDayPublishedSource
+  })
   const trustedCurrencyBaseline = buildTrustedCurrencyBaseline({
     publishDate,
     priorSnapshot: priorTrustedSnapshot,
-    sameDayCommittedSnapshot
+    sameDayCommittedSnapshot,
+    primarySource: FRANKFURTER_SOURCE_ID
   })
 
   let primary = null
   let primaryError = null
   try {
-    primary = await fetchErApiSnapshot({ fetchJson })
+    primary = await fetchFrankfurterSnapshot({ fetchJson })
   } catch (error) {
     primaryError = error
     await capture({
       signal: 'upstream_fetch_failure',
       error,
-      context: { workflow: 'daily_publish', source_url: ER_API_URL }
+      context: { workflow: 'daily_publish', source_url: FRANKFURTER_URL }
     })
   }
 
@@ -386,13 +438,34 @@ export async function fetchReconciledRates({
       upstreamDate: primary.date,
       upstreamLastUpdateUtc: primary.timeLastUpdateUtc ?? null,
       upstreamNextUpdateUtc: primary.timeNextUpdateUtc ?? null,
-      upstreamAgeHours
+      upstreamAgeHours,
+      laggedCurrencies: primary.laggedCurrencies ?? []
     })
+
+    // Reject future-dated upstream responses immediately (never relabel).
+    if (primary.date > publishDate || (primary.maxUpstreamDate && primary.maxUpstreamDate > publishDate)) {
+      const futureDate = primary.maxUpstreamDate > publishDate ? primary.maxUpstreamDate : primary.date
+      const error = new Error(
+        `Primary FX source ${primary.source} returned future date ${futureDate} ahead of ${publishDate}; refusing publish`
+      )
+      await capture({
+        signal: 'fx_primary_source_future_date',
+        error,
+        context: {
+          workflow: 'daily_publish',
+          published_source: primary.source,
+          upstream_date: futureDate,
+          publish_date: publishDate
+        }
+      })
+      throw error
+    }
+
     if (primary.date < publishDate) {
-      // Only a genuinely valid prior table may enter `waiting_for_upstream`.
-      // Missing trusted currencies (e.g. USD) or a comparable same-day >5%
-      // disagreement against Frankfurter must still fail hard.
-      const requiredCodes = [...new Set([...trustedCurrencyBaseline.currencyCodes, 'usd'])].sort()
+      // Only a genuinely valid recent prior table (<=96h) may enter
+      // `waiting_for_upstream`. Missing trusted currencies, a >96h stale
+      // upstream, or a private cross-check >5% disagreement must fail hard.
+      const requiredCodes = [...new Set([...trustedCurrencyBaseline.currencyCodes, ...APP_PICKER_CURRENCIES])].sort()
       const baselineRates = Object.fromEntries(requiredCodes.map((code) => [code, 1]))
       const missingCodes = findMissingCurrencyCodes(primary.rates, baselineRates)
         .filter((code) => PROTECTED_CORE_CURRENCIES.has(code) || !Object.hasOwn(priorQuarantinedStreaks ?? {}, code))
@@ -416,28 +489,47 @@ export async function fetchReconciledRates({
         throw error
       }
 
-      let priorSecondary = null
-      try {
-        priorSecondary = await fetchFrankfurterSnapshot({ fetchJson })
-      } catch {
-        priorSecondary = null
+      if (upstreamAgeHours !== null && upstreamAgeHours > PRIMARY_STALE_REFUSE_AGE_HOURS) {
+        const error = new Error(
+          `Primary FX source ${primary.source} is stale (${primary.date}, age=${upstreamAgeHours}h > ${PRIMARY_STALE_REFUSE_AGE_HOURS}h); refusing publish`
+        )
+        await capture({
+          signal: 'fx_primary_source_stale',
+          error,
+          context: {
+            workflow: 'daily_publish',
+            published_source: primary.source,
+            upstream_date: primary.date,
+            upstream_age_hours: upstreamAgeHours
+          }
+        })
+        throw error
       }
-      if (priorSecondary) {
-        onMetadata({ secondaryDate: priorSecondary.date })
-        if (priorSecondary.date === primary.date) {
-          const priorRec = buildReconciliation({ primary, secondary: priorSecondary, publishDate: primary.date })
-          if (priorRec.reconciliation.agreement && priorRec.reconciliation.agreement.intersectionCount >= SECONDARY_MIN_CURRENCIES) {
-            const { refusals } = evaluateCrossSourceAgreement(priorRec.reconciliation.agreement)
-            if (refusals.length > 0) {
-              const error = new Error(
-                `cross-source disagreement >5% between er-api and Frankfurter on ${primary.date}: ${refusals.map((entry) => entry.code).join(', ')}`
-              )
-              await capture({
-                signal: 'fx_cross_source_disagreement',
-                error,
-                context: { workflow: 'daily_publish', upstream_date: primary.date, refusals }
-              })
-              throw error
+
+      if (enablePrivateErApiCheck) {
+        let priorPrivateCheck = null
+        try {
+          priorPrivateCheck = await fetchErApiSnapshot({ fetchJson })
+        } catch {
+          priorPrivateCheck = null
+        }
+        if (priorPrivateCheck) {
+          onMetadata({ secondaryDate: priorPrivateCheck.date })
+          if (priorPrivateCheck.date === primary.date) {
+            const priorRec = buildReconciliation({ primary, secondary: priorPrivateCheck, publishDate: primary.date })
+            if (priorRec.reconciliation.privateComparison && priorRec.reconciliation.privateComparison.intersectionCount >= SECONDARY_MIN_CURRENCIES) {
+              const { refusals } = evaluateCrossSourceAgreement(priorRec.reconciliation.privateComparison)
+              if (refusals.length > 0) {
+                const error = new Error(
+                  `private cross-source disagreement >5% between Frankfurter v2 and er-api on ${primary.date}: ${refusals.map((entry) => entry.code).join(', ')}`
+                )
+                await capture({
+                  signal: 'fx_cross_source_disagreement',
+                  error,
+                  context: { workflow: 'daily_publish', upstream_date: primary.date, refusals }
+                })
+                throw error
+              }
             }
           }
         }
@@ -449,24 +541,29 @@ export async function fetchReconciledRates({
         upstreamDate: primary.date,
         upstreamLastUpdateUtc: primary.timeLastUpdateUtc ?? null,
         upstreamNextUpdateUtc: primary.timeNextUpdateUtc ?? null,
-        upstreamAgeHours
+        upstreamAgeHours,
+        laggedCurrencies: primary.laggedCurrencies ?? []
       })
     }
   }
 
-  let secondary = null
-  try {
-    secondary = await fetchFrankfurterSnapshot({ fetchJson })
-    if (secondary) {
-      onMetadata({ secondaryDate: secondary.date })
+  // Optional private transition comparison against er-api. Values from er-api
+  // are NEVER published and NEVER used as a fallback if Frankfurter v2 fails.
+  let privateErApi = null
+  if (primary && enablePrivateErApiCheck) {
+    try {
+      privateErApi = await fetchErApiSnapshot({ fetchJson })
+      if (privateErApi) {
+        onMetadata({ secondaryDate: privateErApi.date })
+      }
+    } catch (error) {
+      warn(`Private er-api transition comparison unavailable: ${error.message}`)
+      await capture({
+        signal: 'fx_secondary_source_unavailable',
+        error,
+        context: { workflow: 'daily_publish', source_url: ER_API_URL }
+      })
     }
-  } catch (error) {
-    warn(`Frankfurter cross-check source unavailable: ${error.message}`)
-    await capture({
-      signal: 'fx_secondary_source_unavailable',
-      error,
-      context: { workflow: 'daily_publish', source_url: FRANKFURTER_URL }
-    })
   }
 
   let quarantinedAnomalies = []
@@ -476,7 +573,7 @@ export async function fetchReconciledRates({
     try {
       quarantine = quarantineRates({
         rates: primary.rates,
-        secondary,
+        secondary: privateErApi,
         publishDate,
         archive,
         prior: priorTrustedSnapshot,
@@ -538,13 +635,13 @@ export async function fetchReconciledRates({
     }
   }
 
-  const { rates, reconciliation } = buildReconciliation({ primary, secondary, publishDate })
+  const { rates, reconciliation } = buildReconciliation({ primary, secondary: privateErApi, publishDate })
   reconciliation.trustedCurrencyBaseline = trustedCurrencyBaseline
   reconciliation.quarantinedAnomalies = quarantinedAnomalies
   reconciliation.quarantinedStreaks = quarantinedStreaks
   if (!rates || Object.keys(rates).length === 0) {
     throw new Error(
-      `Primary FX source unavailable and no exact-date archive fallback is enabled; refusing partial-currency publish${
+      `Primary FX source Frankfurter v2 unavailable and no fallback to er-api or archive is enabled; refusing publish${
         primaryError?.message ? `: ${primaryError.message}` : ''
       }`
     )
@@ -576,59 +673,61 @@ export async function fetchReconciledRates({
     throw error
   }
 
-  const secondaryState = reconciliation.sources.find((source) => source.source === 'frankfurter')
-  if (secondaryState && !secondaryState.fresh) {
-    const error = new Error(
-      `Frankfurter cross-check source is stale (${secondaryState.date}, age=${secondaryState.ageHours}h)`
-    )
-    warn(error.message)
-    await capture({
-      signal: 'fx_secondary_source_stale',
-      error,
-      context: { workflow: 'daily_publish', source_url: FRANKFURTER_URL }
-    })
-  }
-
-  if (reconciliation.agreement && reconciliation.agreement.intersectionCount < SECONDARY_MIN_CURRENCIES) {
-    const error = new Error(
-      `Frankfurter cross-check intersection is incomplete (${reconciliation.agreement.intersectionCount}/${SECONDARY_MIN_CURRENCIES})`
-    )
-    warn(error.message)
-    await capture({
-      signal: 'fx_secondary_source_incomplete_intersection',
-      error,
-      context: { workflow: 'daily_publish', source_url: FRANKFURTER_URL }
-    })
-    reconciliation.agreement = null
-  }
-
-  if (reconciliation.agreement) {
-    const { warns, refusals } = evaluateCrossSourceAgreement(reconciliation.agreement)
-    if (warns.length > 0) {
-      warn(
-        `cross-source: ${warns.length} intersection currency(ies) diverge beyond the warn band: ${warns
-          .slice(0, 8)
-          .map((entry) => `${entry.code} ${(entry.relDiff * 100).toFixed(2)}%`)
-          .join(', ')}`
-      )
-    }
-    if (refusals.length > 0) {
+  if (enablePrivateErApiCheck && privateErApi) {
+    const privateAgeHours = snapshotAgeHours(privateErApi.date, publishDate)
+    if (!isSecondaryFresh(privateErApi.date, publishDate)) {
       const error = new Error(
-        `cross-source disagreement >5% between er-api and Frankfurter: ${refusals.map((entry) => entry.code).join(', ')}`
+        `Private er-api comparison source is stale (${privateErApi.date}, age=${privateAgeHours}h)`
       )
+      warn(error.message)
       await capture({
-        signal: 'fx_cross_source_disagreement',
+        signal: 'fx_secondary_source_stale',
         error,
-        context: { workflow: 'daily_publish', refusals }
+        context: { workflow: 'daily_publish', source_url: ER_API_URL }
       })
-      throw error
     }
   }
 
-  const summary = reconciliation.agreement
-    ? `intersection=${reconciliation.agreement.intersectionCount} maxDrift=${(reconciliation.agreement.maxRelDiff * 100).toFixed(3)}% secondaryLagged=${reconciliation.agreement.secondaryLagged}`
-    : 'single-source (no cross-check)'
-  log(`Sources: published=${reconciliation.publishedSource} stale=${reconciliation.stale} ${summary}`)
+  if (reconciliation.privateComparison) {
+    if (reconciliation.privateComparison.intersectionCount < SECONDARY_MIN_CURRENCIES) {
+      const error = new Error(
+        `Private er-api comparison intersection is incomplete (${reconciliation.privateComparison.intersectionCount}/${SECONDARY_MIN_CURRENCIES})`
+      )
+      warn(error.message)
+      await capture({
+        signal: 'fx_secondary_source_incomplete_intersection',
+        error,
+        context: { workflow: 'daily_publish', source_url: ER_API_URL }
+      })
+      reconciliation.privateComparison = null
+    } else {
+      const { warns, refusals } = evaluateCrossSourceAgreement(reconciliation.privateComparison)
+      if (warns.length > 0) {
+        warn(
+          `private cross-source: ${warns.length} intersection currency(ies) diverge beyond the warn band: ${warns
+            .slice(0, 8)
+            .map((entry) => `${entry.code} ${(entry.relDiff * 100).toFixed(2)}%`)
+            .join(', ')}`
+        )
+      }
+      if (refusals.length > 0) {
+        const error = new Error(
+          `private cross-source disagreement >5% between Frankfurter v2 and er-api: ${refusals.map((entry) => entry.code).join(', ')}`
+        )
+        await capture({
+          signal: 'fx_cross_source_disagreement',
+          error,
+          context: { workflow: 'daily_publish', refusals }
+        })
+        throw error
+      }
+    }
+  }
+
+  const summary = reconciliation.privateComparison
+    ? `privateCompare intersection=${reconciliation.privateComparison.intersectionCount} maxDrift=${(reconciliation.privateComparison.maxRelDiff * 100).toFixed(3)}% secondaryLagged=${reconciliation.privateComparison.secondaryLagged}`
+    : 'frankfurter-v2 blended (no er-api comparison)'
+  log(`Sources: published=${reconciliation.publishedSource} upstreamDate=${reconciliation.upstreamDate} stale=${reconciliation.stale} ${summary}`)
 
   return { rates, reconciliation, sameDayCommittedSnapshot }
 }

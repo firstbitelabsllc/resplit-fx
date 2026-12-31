@@ -13,14 +13,24 @@ const PARITY_SNAPSHOTS_DIR = path.join(PARITY_DIR, 'snapshots')
 const PUBLISH_DATE = '2026-11-11'
 const PRIOR_DATE = '2026-11-10'
 const NOW = new Date(`${PUBLISH_DATE}T01:00:00.000Z`)
-const ER_API_URL = 'https://open.er-api.com/v6/latest/EUR'
-const FRANKFURTER_URL = 'https://api.frankfurter.app/latest?base=EUR'
+const { computeExactCrossRate, computeExactCrossRates } = require('../scripts/lib/cross-rate')
+const { ER_API_URL, FRANKFURTER_URL, normalizeRates } = require('../scripts/lib/sources')
 
 const ER_API_TEXT = fs.readFileSync(path.join(PUBLISH_FIXTURES, `er-api-${PUBLISH_DATE}.json`), 'utf8')
-const FRANKFURTER_TEXT = fs.readFileSync(path.join(PUBLISH_FIXTURES, `frankfurter-${PUBLISH_DATE}.json`), 'utf8')
+const FRANKFURTER_TEXT = fs.readFileSync(path.join(PUBLISH_FIXTURES, `frankfurter-v2-${PUBLISH_DATE}.json`), 'utf8')
 
-const { computeExactCrossRate, computeExactCrossRates } = require('../scripts/lib/cross-rate')
-const { normalizeRates } = require('../scripts/lib/sources')
+function frankfurterV2RowsFromRates(date, rates) {
+  return JSON.stringify(
+    Object.entries(rates)
+      .filter(([code]) => code.toLowerCase() !== 'eur')
+      .map(([code, rate]) => ({
+        date,
+        base: 'EUR',
+        quote: code.toUpperCase(),
+        rate,
+      }))
+  )
+}
 
 function loadParitySnapshots() {
   return fs.readdirSync(PARITY_SNAPSHOTS_DIR)
@@ -419,12 +429,13 @@ test('non-core anomaly quarantines on day 1 and is withheld on consecutive day 2
   const { runCompactDailyPublish } = await import('../worker/src/fx-publish/compact-publish.mjs')
 
   // Core currency jump (USD 5x) MUST refuse on day 1 with 0 writes.
-  const coreBad = JSON.parse(ER_API_TEXT)
-  coreBad.rates.USD = coreBad.rates.USD * 5
+  const coreBadRows = JSON.parse(FRANKFURTER_TEXT).map((row) => (
+    row.quote === 'USD' ? { ...row, rate: row.rate * 5 } : row
+  ))
   await assert.rejects(
     () => runCompactDailyPublish({
       now: NOW,
-      fetchImpl: makeUpstreamFetch({ [ER_API_URL]: JSON.stringify(coreBad), [FRANKFURTER_URL]: FRANKFURTER_TEXT }),
+      fetchImpl: makeUpstreamFetch({ [FRANKFURTER_URL]: JSON.stringify(coreBadRows) }),
       store,
       requireFullArchiveSpan: false,
     }),
@@ -433,14 +444,16 @@ test('non-core anomaly quarantines on day 1 and is withheld on consecutive day 2
   assert.equal((await store.readManifest()).manifest.latestDate, PRIOR_DATE)
 
   // Non-core currency jump (ZWG 5x) quarantines on day 1 and carries forward prior rate.
-  const nonCoreBad = JSON.parse(ER_API_TEXT)
   const priorSnap = priorSnapshots.find((s) => s.date === PRIOR_DATE)
   const priorZwg = priorSnap.rates.zwg
-  nonCoreBad.rates.ZWG = priorZwg * 5
+  const nonCoreBadRows = [
+    ...JSON.parse(FRANKFURTER_TEXT),
+    { date: PUBLISH_DATE, base: 'EUR', quote: 'ZWG', rate: priorZwg * 5 },
+  ]
   const day1Captures = []
   const day1 = await runCompactDailyPublish({
     now: NOW,
-    fetchImpl: makeUpstreamFetch({ [ER_API_URL]: JSON.stringify(nonCoreBad), [FRANKFURTER_URL]: FRANKFURTER_TEXT }),
+    fetchImpl: makeUpstreamFetch({ [FRANKFURTER_URL]: JSON.stringify(nonCoreBadRows) }),
     store,
     requireFullArchiveSpan: false,
     capture: async (issue) => day1Captures.push(issue),
@@ -453,15 +466,14 @@ test('non-core anomaly quarantines on day 1 and is withheld on consecutive day 2
 
   // Day 2 consecutive jump on ZWG: the rest publish, ZWG is left out, not carried.
   const day2Date = '2026-11-12'
-  const day2Er = JSON.parse(ER_API_TEXT)
-  day2Er.time_last_update_utc = 'Thu, 12 Nov 2026 00:02:32 +0000'
-  day2Er.rates.ZWG = priorZwg * 5
-  const day2Frank = JSON.parse(FRANKFURTER_TEXT)
-  day2Frank.date = day2Date
+  const day2Rows = [
+    ...JSON.parse(FRANKFURTER_TEXT).map((row) => ({ ...row, date: day2Date })),
+    { date: day2Date, base: 'EUR', quote: 'ZWG', rate: priorZwg * 5 },
+  ]
   const day2Captures = []
   await runCompactDailyPublish({
     now: new Date(`${day2Date}T01:00:00.000Z`),
-    fetchImpl: makeUpstreamFetch({ [ER_API_URL]: JSON.stringify(day2Er), [FRANKFURTER_URL]: JSON.stringify(day2Frank) }),
+    fetchImpl: makeUpstreamFetch({ [FRANKFURTER_URL]: JSON.stringify(day2Rows) }),
     store,
     requireFullArchiveSpan: false,
     capture: async (issue) => day2Captures.push(issue),
@@ -700,13 +712,15 @@ function tenYearsOfDays(rates, end, days) {
   }).filter(({ date }) => !date.endsWith('-08-03'))
 }
 
-// The upstream answers for a later night: the same tables, dated that day, with that day's lira.
+// The upstream answers for a later night: Frankfurter v2 blended rows dated that day, with that day's lira.
 function upstreamOn(date, lira) {
-  const erApi = JSON.parse(ER_API_TEXT)
-  const seconds = Date.parse(date) / 1000
+  const baseRows = JSON.parse(FRANKFURTER_TEXT).map((row) => ({
+    ...row,
+    date,
+    rate: row.quote === 'TRY' ? lira : row.rate,
+  }))
   return {
-    [ER_API_URL]: JSON.stringify({ ...erApi, time_last_update_unix: seconds, time_last_update_utc: new Date(date).toUTCString(), rates: { ...erApi.rates, TRY: lira } }),
-    [FRANKFURTER_URL]: JSON.stringify({ ...JSON.parse(FRANKFURTER_TEXT), date, rates: { ...JSON.parse(FRANKFURTER_TEXT).rates, TRY: lira } }),
+    [FRANKFURTER_URL]: JSON.stringify(baseRows),
   }
 }
 

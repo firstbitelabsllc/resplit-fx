@@ -10,22 +10,16 @@ const PARITY_SNAPSHOTS_DIR = path.join(__dirname, 'fixtures', 'parity', 'snapsho
 const PUBLISH_DATE = '2026-11-11'
 const PRIOR_DATE = '2026-11-10'
 const TOMORROW_DATE = '2026-11-12'
-const ER_API_URL = 'https://open.er-api.com/v6/latest/EUR'
-const FRANKFURTER_URL = 'https://api.frankfurter.app/latest?base=EUR'
+const { ER_API_URL, FRANKFURTER_URL, normalizeRates } = require('../scripts/lib/sources')
 const CRON_EXPR = '0 1-23 * * *'
 
 const ER_API_TEXT = fs.readFileSync(path.join(PUBLISH_FIXTURES, `er-api-${PUBLISH_DATE}.json`), 'utf8')
-const FRANKFURTER_TEXT = fs.readFileSync(path.join(PUBLISH_FIXTURES, `frankfurter-${PUBLISH_DATE}.json`), 'utf8')
-const { normalizeRates } = require('../scripts/lib/sources')
+const FRANKFURTER_TEXT = fs.readFileSync(path.join(PUBLISH_FIXTURES, `frankfurter-v2-${PUBLISH_DATE}.json`), 'utf8')
 
-function erApiPayloadFor(date, { mutate } = {}) {
-  const data = JSON.parse(ER_API_TEXT)
-  data.time_last_update_utc = new Date(`${date}T00:02:32Z`).toUTCString().replace('GMT', '+0000')
-  const next = new Date(`${date}T00:31:42Z`)
-  next.setUTCDate(next.getUTCDate() + 1)
-  data.time_next_update_utc = next.toUTCString().replace('GMT', '+0000')
-  if (mutate) mutate(data)
-  return JSON.stringify(data)
+function frankfurterPayloadFor(date, { mutate } = {}) {
+  const rows = JSON.parse(FRANKFURTER_TEXT).map((row) => ({ ...row, date }))
+  if (mutate) mutate(rows)
+  return JSON.stringify(rows)
 }
 
 async function seedYesterdayBucket() {
@@ -136,8 +130,7 @@ test('fault row 1: table late at 01:00 waits silently with 0 R2 writes, then pub
   const sentry = makeFakeSentry()
   const logs = []
   const routes = {
-    [ER_API_URL]: erApiPayloadFor(PRIOR_DATE),
-    [FRANKFURTER_URL]: FRANKFURTER_TEXT,
+    [FRANKFURTER_URL]: frankfurterPayloadFor(PRIOR_DATE),
   }
   const { createHandler } = await import('../worker/src/fx-publish/handler.mjs')
   const handler = createHandler({
@@ -153,7 +146,7 @@ test('fault row 1: table late at 01:00 waits silently with 0 R2 writes, then pub
   assert.equal(sentry.checkIns.at(-1).status, 'ok')
 
   // Upstream lands by 05:00 -> publishes 6 compact objects with manifest linearized at index 2.
-  routes[ER_API_URL] = ER_API_TEXT
+  routes[FRANKFURTER_URL] = FRANKFURTER_TEXT
   await handler.scheduled(scheduledAt(5), env)
   assert.equal(bucket.putLog.length, 6)
   assert.equal(bucket.putLog[2].key, 'archive-manifest.json')
@@ -170,8 +163,7 @@ test('fault row 2: table never posts pages once at 12:00 (fx_upstream_overdue) a
   const bucket = await seedYesterdayBucket()
   const sentry = makeFakeSentry()
   const routes = {
-    [ER_API_URL]: erApiPayloadFor(PRIOR_DATE),
-    [FRANKFURTER_URL]: FRANKFURTER_TEXT,
+    [FRANKFURTER_URL]: frankfurterPayloadFor(PRIOR_DATE),
   }
   const { createHandler } = await import('../worker/src/fx-publish/handler.mjs')
   const handler = createHandler({
@@ -191,20 +183,16 @@ test('fault row 2: table never posts pages once at 12:00 (fx_upstream_overdue) a
   assert.equal(bucket.putLog.length, 0)
 })
 
-test('fault rows 3-5: garbage table, tomorrow-dated table, and >5% Frankfurter disagreement fail closed with 0 R2 writes', async () => {
+test('fault rows 3-5: garbage table, tomorrow-dated table, and >5% private er-api disagreement fail closed with 0 R2 writes', async () => {
   const { createHandler } = await import('../worker/src/fx-publish/handler.mjs')
 
+  const badErApi = JSON.parse(ER_API_TEXT)
+  badErApi.rates.USD = badErApi.rates.USD * 1.15
+
   const cases = [
-    { name: 'garbage', er: 'not json', frank: FRANKFURTER_TEXT },
-    { name: 'tomorrow', er: erApiPayloadFor(TOMORROW_DATE), frank: FRANKFURTER_TEXT },
-    {
-      name: 'disagreement',
-      er: ER_API_TEXT,
-      frank: JSON.stringify({
-        ...JSON.parse(FRANKFURTER_TEXT),
-        rates: { ...JSON.parse(FRANKFURTER_TEXT).rates, USD: JSON.parse(FRANKFURTER_TEXT).rates.USD * 1.15 },
-      }),
-    },
+    { name: 'garbage', frank: 'not json', er: ER_API_TEXT, crossCheck: false },
+    { name: 'tomorrow', frank: frankfurterPayloadFor(TOMORROW_DATE), er: ER_API_TEXT, crossCheck: false },
+    { name: 'disagreement', frank: FRANKFURTER_TEXT, er: JSON.stringify(badErApi), crossCheck: true },
   ]
 
   for (const tc of cases) {
@@ -216,7 +204,11 @@ test('fault rows 3-5: garbage table, tomorrow-dated table, and >5% Frankfurter d
       writeLine: () => {},
     })
     await assert.rejects(
-      () => handler.scheduled(scheduledAt(2), { FX_ARCHIVE: bucket, SENTRY_DSN: 'https://key@sentry.invalid/1' }),
+      () => handler.scheduled(scheduledAt(2), {
+        FX_ARCHIVE: bucket,
+        SENTRY_DSN: 'https://key@sentry.invalid/1',
+        ...(tc.crossCheck ? { FX_ENABLE_ER_API_CROSS_CHECK: '1' } : {}),
+      }),
       `${tc.name} must reject`
     )
     assert.equal(bucket.putLog.length, 0, `${tc.name} must write 0 R2 objects`)
@@ -231,7 +223,9 @@ test('manual POST /run enforces constant-time bearer auth, supports dryRun, and 
   const secret = 'super-secret-trigger-value-do-not-log'
   const { createHandler } = await import('../worker/src/fx-publish/handler.mjs')
   const handler = createHandler({
-    fetchImpl: async (url) => new Response(String(url) === ER_API_URL ? ER_API_TEXT : FRANKFURTER_TEXT, { status: 200 }),
+    fetchImpl: async (url) => new Response(String(url) === FRANKFURTER_URL ? FRANKFURTER_TEXT : '404', {
+      status: String(url) === FRANKFURTER_URL ? 200 : 404,
+    }),
     writeLine: (_lvl, line) => logs.push(line),
     clock: () => new Date(`${PUBLISH_DATE}T02:00:00Z`),
   })

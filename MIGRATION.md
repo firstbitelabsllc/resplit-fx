@@ -28,7 +28,7 @@ No client wire contract changes during or after migration:
    npx wrangler login
    npx wrangler r2 bucket create resplit-fx-archive
    ```
-3. Attach a read-only Cloudflare Custom Domain `fx-archive.resplit.app` to `resplit-fx-archive` so independent web mirrors (for example `/api/fx/*` on Vercel) can read compact JSON over HTTPS without depending on the `resplit-fx` Worker.
+3. Keep `resplit-fx-archive` private behind the Worker's internal `FX_ARCHIVE` R2 binding (do not attach a public R2 custom domain). Independent web mirrors (such as `/api/fx/*`) read through the authenticated/canonical `fx.resplit.app` gateway or internal server binding instead of exposing raw bucket objects.
 
 ## Phase 1: Seed R2 From Legacy Pages With 0-ULP Parity Proof
 
@@ -59,7 +59,7 @@ npx wrangler r2 object put resplit-fx-archive/latest.json --file "$STAGE/latest.
 rm -rf "$STAGE"
 ```
 
-Verify readback against `https://fx-archive.resplit.app/archive-manifest.json` and `https://fx-archive.resplit.app/latest.json`.
+Verify readback via `wrangler r2 object get resplit-fx-archive/archive-manifest.json` and `resplit-fx-archive/latest.json` (or via the `resplit-fx-gateway` `/quote` and `/coverage` endpoints bound to `FX_ARCHIVE`).
 
 ## Phase 2: Dual-Write and Shadow Verification (Zero Risk)
 
@@ -70,7 +70,7 @@ Verify readback against `https://fx-archive.resplit.app/archive-manifest.json` a
 ## Phase 3: Cut Over Production Reads to R2
 
 1. Bind `FX_ARCHIVE` (`resplit-fx-archive`) on the production gateway serving `fx.resplit.app` (or route `/quote`, `/history`, `/coverage`, `/cron/fx-canary` specifically to `resplit-fx-gateway` while keeping `/ocr/*` on the existing OCR Worker so FX releases are permanently decoupled from OCR deploys).
-2. Update web mirror (`/api/fx/*`) configuration to read compact JSON from `https://fx-archive.resplit.app`.
+2. Keep the web mirror (`/api/fx/*`) reading through the canonical gateway (`https://fx.resplit.app`) rather than exposing archive storage directly.
 3. Probe live readback:
    ```bash
    TODAY=$(date -u +%F)

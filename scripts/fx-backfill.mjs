@@ -5,7 +5,7 @@
 //   node scripts/fx-backfill.mjs --archive-dir DIR [--record-dir DIR] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--write]
 //
 // Without `--write`, builds and validates every saved day and writes nothing.
-// The record holds <YYYY-MM-DD>/{er-api.json,frankfurter.json,fetched_at}.
+// The record holds <YYYY-MM-DD>/{frankfurter.json,fetched_at} (and optional er-api.json for private comparison only).
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -24,9 +24,12 @@ export function readSavedDays(recordDir, { from = null, to = null } = {}) {
     .sort()
     .map((date) => {
       const dir = path.join(recordDir, date)
-      const read = (name) => {
+      const read = (name, { required = true } = {}) => {
         const file = path.join(dir, name)
-        if (!fs.existsSync(file)) throw new Error(`${date}: saved record has no ${name}`)
+        if (!fs.existsSync(file)) {
+          if (required) throw new Error(`${date}: saved record has no ${name}`)
+          return null
+        }
         return fs.readFileSync(file, 'utf8')
       }
       const fetchedAt = read('fetched_at').trim()
@@ -39,8 +42,8 @@ export function readSavedDays(recordDir, { from = null, to = null } = {}) {
         kind: 'saved_upstream',
         date,
         generatedAt,
-        erApiText: read('er-api.json'),
         frankfurterText: read('frankfurter.json'),
+        erApiText: read('er-api.json', { required: false }),
       }
     })
 }

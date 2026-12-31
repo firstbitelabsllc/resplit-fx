@@ -2,8 +2,13 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 
 function makeRates(overrides = {}) {
-  const rates = { eur: 1, usd: 1.1, gbp: 0.85, jpy: 165, cad: 1.5, aud: 1.65 }
-  for (let i = 0; i < 105; i += 1) {
+  const { APP_PICKER_CURRENCIES } = require('../scripts/lib/sources')
+  const rates = {}
+  for (let i = 0; i < APP_PICKER_CURRENCIES.length; i += 1) {
+    const code = APP_PICKER_CURRENCIES[i]
+    rates[code] = code === 'eur' ? 1 : 1.1 + i * 0.25
+  }
+  for (let i = 0; i < 60; i += 1) {
     const a = String.fromCharCode(97 + Math.floor(i / 26))
     const b = String.fromCharCode(97 + (i % 26))
     rates[`x${a}${b}`] = 10 + i
@@ -88,15 +93,17 @@ test('reconcile: quarantines non-core anomaly on day 1 and withholds it with an 
   const anomalousRates = makeRates({ xaa: 35 }) // 3.5x jump on non-core code
 
   const makeFetch = () => async (url) => {
-    if (String(url).includes('er-api')) {
-      return {
-        result: 'success',
-        base_code: 'EUR',
-        time_last_update_utc: 'Tue, 10 Nov 2026 00:00:01 +0000',
-        rates: Object.fromEntries(Object.entries(anomalousRates).map(([k, v]) => [k.toUpperCase(), v])),
-      }
+    if (String(url).includes('frankfurter.dev')) {
+      return Object.entries(anomalousRates)
+        .filter(([code]) => code !== 'eur')
+        .map(([code, rate]) => ({
+          date: '2026-11-10',
+          base: 'EUR',
+          quote: code.toUpperCase(),
+          rate,
+        }))
     }
-    return { base: 'EUR', date: '2026-11-10', rates: { USD: 1.1, GBP: 0.85, JPY: 165, CAD: 1.5, AUD: 1.65 } }
+    throw new Error(`unexpected URL: ${url}`)
   }
 
   // Day 1: no prior streak -> carries forward prior rate with warn and records streak = 1.
@@ -107,6 +114,7 @@ test('reconcile: quarantines non-core anomaly on day 1 and withholds it with an 
       listDates: () => ['2026-11-09'],
       loadRecord: (d) => d === '2026-11-09' ? { rates: priorRates, coverage: {} } : null,
     },
+    priorPublishedSource: 'frankfurter-v2',
     fetchJson: makeFetch(),
     capture: async (ev) => { day1Captures.push(ev) },
   })
@@ -124,6 +132,7 @@ test('reconcile: quarantines non-core anomaly on day 1 and withholds it with an 
       loadRecord: (d) => d === '2026-11-09' ? { rates: priorRates } : null,
     },
     priorQuarantinedStreaks: { xaa: 1 },
+    priorPublishedSource: 'frankfurter-v2',
     fetchJson: makeFetch(),
     capture: async (ev) => { day2Captures.push(ev) },
   })

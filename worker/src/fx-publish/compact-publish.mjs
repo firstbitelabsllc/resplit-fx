@@ -31,6 +31,8 @@ import {
 } from './reconcile.mjs'
 
 const {
+  APP_PICKER_CURRENCIES,
+  FRANKFURTER_SOURCE_ID,
   BASE_SELF_RATE_EPSILON,
   ER_API_URL,
   FRANKFURTER_URL,
@@ -323,6 +325,7 @@ export async function buildCompactPackage({
   generatedAt,
   touchedYears = null,
   quarantinedStreaks = reconciliation?.quarantinedStreaks,
+  previousSupportedCurrencies = [],
 }) {
   const normalizedLatestRates = normalizeRates(latestRates)
   const snapshotDigests = {}
@@ -356,9 +359,10 @@ export async function buildCompactPackage({
   const reconciliationMetadata = reconciliation
     ? {
       publishedSource: reconciliation.publishedSource,
+      upstreamDate: reconciliation.upstreamDate ?? reconciliation.publishedDate ?? dateToday,
       stale: reconciliation.stale,
       sources: reconciliation.sources,
-      agreement: reconciliation.agreement,
+      agreement: reconciliation.agreement ?? null,
       trustedCurrencyBaseline: reconciliation.trustedCurrencyBaseline,
       ...(reconciliation.quarantinedAnomalies?.length
         ? {
@@ -415,13 +419,19 @@ export async function buildCompactPackage({
   }
 
   const availableDates = enrichedSnapshots.map((snapshot) => snapshot.date)
-  // A withheld currency stays known, so /quote and /history keep serving its
-  // archived days instead of answering "Invalid currency code".
-  const supportedCurrencies = [
+  // A withheld currency stays known, and currencies previously supported by
+  // the published manifest stay known across a source switch so old receipts
+  // in legacy fiat currencies keep converting (without admitting pre-2026
+  // crypto codes that were never in supportedCurrencies).
+  const activeCurrencies = [
     ...Object.keys(normalizedLatestRates),
     ...quarantineWithheldCodes({ rates: normalizedLatestRates, quarantinedStreaks }),
   ].sort()
-  const incompleteDates = buildIncompleteDates(enrichedSnapshots, supportedCurrencies)
+  const preservedSupported = Array.isArray(previousSupportedCurrencies)
+    ? previousSupportedCurrencies.map((code) => String(code).toLowerCase()).filter((code) => /^[a-z]{3}$/.test(code))
+    : []
+  const supportedCurrencies = [...new Set([...activeCurrencies, ...preservedSupported])].sort()
+  const incompleteDates = buildIncompleteDates(enrichedSnapshots, activeCurrencies)
   const gapCount = computeGapCount(availableDates)
 
   const historyStartDate = dateDaysBeforeUTC(dateToday, HISTORY_DAYS - 1)
@@ -448,6 +458,7 @@ export async function buildCompactPackage({
     latestSha256,
     availableDates,
     gapCount,
+    activeCurrencies,
     supportedCurrencies,
     incompleteDates,
     yearKeys,
@@ -470,7 +481,7 @@ export async function buildCompactPackage({
     archiveLatestDate: archiveManifest.latestDate,
     archiveGapCount: archiveManifest.gapCount,
     archiveIncompleteDateCount: incompleteDates.length,
-    sources: reconciliation ? reconciliation.sources.map((source) => source.source) : ['er-api'],
+    sources: reconciliation ? reconciliation.sources.map((source) => source.source) : [FRANKFURTER_SOURCE_ID],
     crossSource,
   }
 
@@ -570,6 +581,21 @@ export async function validateCompactPackage({
     Number.isFinite(snapshot.rates.eur) && approximatelyEqual(snapshot.rates.eur, 1, BASE_SELF_RATE_EPSILON),
     `snapshot EUR self-rate must equal 1, got ${snapshot.rates.eur}`
   )
+  const missingPicker = APP_PICKER_CURRENCIES.filter((code) => !(Number.isFinite(snapshot.rates[code]) && snapshot.rates[code] > 0))
+  ensure(
+    missingPicker.length === 0,
+    `snapshot missing required app picker currency(ies): ${missingPicker.join(', ')}`
+  )
+  ensure(
+    snapshot.publishedSource !== 'er-api',
+    'publishedSource must never be er-api; only Frankfurter v2 blended rates may be published'
+  )
+  if (snapshot.upstreamDate !== undefined) {
+    ensure(
+      snapshot.upstreamDate === snapshot.date,
+      `snapshot upstreamDate ${snapshot.upstreamDate} does not match snapshot date ${snapshot.date}; refusing to relabel rates`
+    )
+  }
   ensure(isIsoDate(meta.latestDate), 'meta latestDate invalid')
   ensure(
     snapshot.date === meta.latestDate && latest.date === meta.latestDate && manifest.latestDate === meta.latestDate,
@@ -617,6 +643,7 @@ export async function validateCompactPackage({
       withheld,
       candidateRates: snapshot.rates,
       snapshotDate: snapshot.date,
+      publishedSource: snapshot.publishedSource ?? FRANKFURTER_SOURCE_ID,
       priorSnapshot,
       priorDate: priorSnapshot?.date ?? null,
       sameDayCommittedSnapshot: sameDayCommittedSnapshot?.date === snapshot.date ? sameDayCommittedSnapshot : null,
@@ -624,7 +651,12 @@ export async function validateCompactPackage({
   }
 
   if (priorSnapshot) {
-    const priorRequiredRates = Object.fromEntries(snapshotCurrencyCodes(priorSnapshot).map((code) => [code, 1]))
+    const pickerSet = new Set(APP_PICKER_CURRENCIES)
+    const sameSource = (priorSnapshot.publishedSource ?? null) === (snapshot.publishedSource ?? FRANKFURTER_SOURCE_ID)
+    const requiredPriorCodes = sameSource
+      ? snapshotCurrencyCodes(priorSnapshot)
+      : snapshotCurrencyCodes(priorSnapshot).filter((code) => pickerSet.has(code))
+    const priorRequiredRates = Object.fromEntries(requiredPriorCodes.map((code) => [code, 1]))
     const missingCodes = findMissingCurrencyCodes(snapshot.rates, priorRequiredRates)
       .filter((code) => !withheld.includes(code))
     ensure(
@@ -641,13 +673,13 @@ export async function validateCompactPackage({
     )
     ensure(
       gross.length === 0,
-      `rate-sanity: ${gross.length} currency(ies) jumped >2x vs ${priorSnapshot.date} — likely a bad upstream rate, refusing to publish: ${gross
+      `rate-sanity: ${gross.length} currency(ies) jumped >2x vs ${priorSnapshot.date} - likely a bad upstream rate, refusing to publish: ${gross
         .slice(0, 8)
         .map((g) => `${g.code} ${g.prev}->${g.rate} (${g.ratio.toFixed(2)}x)`)
         .join(', ')}`
     )
   } else {
-    warnIf(true, 'rate-sanity: no prior archived day before latestDate to compare — value gate skipped')
+    warnIf(true, 'rate-sanity: no prior archived day before latestDate to compare - value gate skipped')
   }
 
   const { warns: crossWarns, refusals: crossRefusals } = evaluateCrossSourceAgreement(snapshot.agreement)
@@ -765,6 +797,7 @@ async function healDerivedAliases({ store, archive, manifest, now }) {
     reconciliation: committedSnap.publishedSource
       ? {
         publishedSource: committedSnap.publishedSource,
+        upstreamDate: committedSnap.upstreamDate ?? committedSnap.date ?? publishDate,
         stale: Boolean(committedSnap.stale),
         sources: committedSnap.sources ?? [],
         agreement: committedSnap.agreement ?? null,
@@ -775,6 +808,7 @@ async function healDerivedAliases({ store, archive, manifest, now }) {
       : null,
     generatedAt: manifest.generatedAt || now.toISOString(),
     touchedYears: committedYears.length > 0 ? committedYears : undefined,
+    previousSupportedCurrencies: manifest.supportedCurrencies ?? [],
   })
   for (const year of healedPkg.touchedYears) {
     const expectedDigest = manifest.yearDigests?.[year]
@@ -806,6 +840,7 @@ export async function runCompactDailyPublish({
   store,
   capture = async () => {},
   dryRun = false,
+  enablePrivateErApiCheck = false,
   requireFullArchiveSpan = true,
   log = () => {},
   warn = () => {},
@@ -850,7 +885,22 @@ export async function runCompactDailyPublish({
     const carriedRecords = new Map(archive.listDates().map((date) => [date, archive.loadRecord(date)]))
     const priorDates = archive.listDates().filter((date) => date < publishDate)
     const priorDate = priorDates.length > 0 ? priorDates[priorDates.length - 1] : null
-    const priorQuarantinedStreaks = await loadQuarantinedStreaks({ store, date: priorDate })
+    const priorSnapshotDoc = priorDate ? await store.readSnapshot(priorDate).catch(() => null) : null
+    const priorPublishedSource = priorSnapshotDoc?.publishedSource ?? null
+    const sameSourceAsPrior = priorPublishedSource === FRANKFURTER_SOURCE_ID
+    // Quarantine streaks and withheld-currency inference belong to the same
+    // upstream source; legacy er-api streaks (e.g. zwg/zwl) must not carry
+    // over when switching to Frankfurter v2.
+    const priorQuarantinedStreaks = !priorDate
+      ? {}
+      : !priorSnapshotDoc
+        ? null
+        : sameSourceAsPrior
+          ? extractQuarantinedStreaks(priorSnapshotDoc)
+          : {}
+    const knownCurrencies = sameSourceAsPrior
+      ? (baselineManifest?.activeCurrencies ?? baselineManifest?.supportedCurrencies ?? [])
+      : (priorSnapshotDoc ? APP_PICKER_CURRENCIES : (baselineManifest?.activeCurrencies ?? baselineManifest?.supportedCurrencies ?? []))
 
     let reconciled
     try {
@@ -863,7 +913,9 @@ export async function runCompactDailyPublish({
         warn,
         log,
         priorQuarantinedStreaks,
-        knownCurrencies: baselineManifest?.supportedCurrencies,
+        priorPublishedSource,
+        knownCurrencies,
+        enablePrivateErApiCheck,
         onMetadata: (metadata) => Object.assign(telemetry, metadata),
       })
     } catch (error) {
@@ -872,6 +924,7 @@ export async function runCompactDailyPublish({
           status: 'waiting_for_upstream',
           publishDate,
           upstreamDate: error.upstreamDate,
+          ...(error.laggedCurrencies?.length ? { laggedCurrencies: error.laggedCurrencies } : {}),
         }
       }
       throw error
@@ -936,9 +989,12 @@ export async function runCompactDailyPublish({
       reconciliation,
       generatedAt: now.toISOString(),
       touchedYears: [...touchedYears],
+      previousSupportedCurrencies: baselineManifest?.supportedCurrencies ?? [],
     })
 
-    const priorSnapshot = priorDate ? archive.loadRecord(priorDate) : null
+    const priorSnapshot = priorDate
+      ? { ...archive.loadRecord(priorDate), publishedSource: priorPublishedSource }
+      : null
     try {
       const { summary } = await validateCompactPackage({
         pkg,
@@ -1128,6 +1184,11 @@ export async function runCompactRangeBackfill({
     const savedFetch = createSavedUpstreamFetchJson(day)
     const priorDate = archive.listDates().filter((date) => date < day.date).at(-1) ?? null
     const priorApplied = applied.find((item) => item.date === priorDate)
+    const priorStoredDoc = !priorApplied && priorDate ? await store.readSnapshot(priorDate).catch(() => null) : null
+    const priorPublishedSource = priorApplied
+      ? priorApplied.snapshotObject.publishedSource ?? null
+      : priorStoredDoc?.publishedSource ?? null
+    const sameSourceAsPrior = priorPublishedSource === FRANKFURTER_SOURCE_ID
     const { rates, reconciliation } = await fetchReconciledRates({
       publishDate: day.date,
       now: day.generatedAt,
@@ -1137,9 +1198,12 @@ export async function runCompactRangeBackfill({
       warn,
       log,
       priorQuarantinedStreaks: priorApplied
-        ? extractQuarantinedStreaks(priorApplied.snapshotObject)
-        : await loadQuarantinedStreaks({ store, date: priorDate }),
-      knownCurrencies: baselineManifest?.supportedCurrencies,
+        ? (sameSourceAsPrior ? extractQuarantinedStreaks(priorApplied.snapshotObject) : {})
+        : (!priorDate ? {} : !priorStoredDoc ? null : (sameSourceAsPrior ? extractQuarantinedStreaks(priorStoredDoc) : {})),
+      priorPublishedSource,
+      knownCurrencies: sameSourceAsPrior
+        ? (baselineManifest?.activeCurrencies ?? baselineManifest?.supportedCurrencies ?? [])
+        : APP_PICKER_CURRENCIES,
     })
     const publicationDate = resolveArchiveDateForPublish({ publishDate: day.date, reconciliation })
     const normalizedRates = normalizeRates(rates)
@@ -1155,9 +1219,10 @@ export async function runCompactRangeBackfill({
       rates: normalizedRates,
       sha256,
       publishedSource: reconciliation.publishedSource,
+      upstreamDate: reconciliation.upstreamDate ?? publicationDate,
       stale: reconciliation.stale,
       sources: reconciliation.sources,
-      agreement: reconciliation.agreement,
+      agreement: reconciliation.agreement ?? null,
       trustedCurrencyBaseline: reconciliation.trustedCurrencyBaseline,
       ...(reconciliation.quarantinedAnomalies?.length
         ? {
@@ -1233,6 +1298,7 @@ export async function runCompactRangeBackfill({
       : (await store.readSnapshot(effectiveLatestDate))?.quarantinedStreaks,
     generatedAt,
     touchedYears: [...touchedYears],
+    previousSupportedCurrencies: baselineManifest?.supportedCurrencies ?? [],
   })
 
   // Validate latest snapshot if advancing, or validate every applied day's invariants.
@@ -1448,15 +1514,19 @@ export function assertSavedDayReadable(day) {
       throw new Error(`${day.date}: saved ${name} is unreadable (${error.message}); refusing backfill`)
     }
   }
-  parse('er-api.json', day.erApiText, parseErApiSnapshot)
   parse('frankfurter.json', day.frankfurterText, parseFrankfurterSnapshot)
+  if (typeof day.erApiText === 'string' && day.erApiText.trim().length > 0) {
+    parse('er-api.json', day.erApiText, parseErApiSnapshot)
+  }
 }
 
 function createSavedUpstreamFetchJson(day) {
   const saved = new Map([
-    [ER_API_URL, day.erApiText],
     [FRANKFURTER_URL, day.frankfurterText],
   ])
+  if (typeof day.erApiText === 'string' && day.erApiText.trim().length > 0) {
+    saved.set(ER_API_URL, day.erApiText)
+  }
   return async (url) => {
     if (!saved.has(url)) {
       throw new Error(`Unexpected network URL during offline backfill: ${url}`)
@@ -1470,6 +1540,7 @@ function validateTrustedCurrencyBaseline({
   withheld,
   candidateRates,
   snapshotDate,
+  publishedSource = FRANKFURTER_SOURCE_ID,
   priorSnapshot,
   priorDate,
   sameDayCommittedSnapshot,
@@ -1502,18 +1573,23 @@ function validateTrustedCurrencyBaseline({
     normalizedBaselineCodes !== null && arraysEqual(baseline.currencyCodes, normalizedBaselineCodes),
     'trusted currency baseline codes must be sorted, unique lowercase strings'
   )
-  const expectedUnion = [...new Set(sourceCodes)].sort((left, right) => left.localeCompare(right))
+  const expectedUnion = [...new Set([...APP_PICKER_CURRENCIES, ...sourceCodes])].sort((left, right) => left.localeCompare(right))
   ensure(
     arraysEqual(normalizedBaselineCodes, expectedUnion),
-    'trusted currency baseline codes must equal the union of its source codes'
+    'trusted currency baseline codes must equal the union of picker and source codes'
   )
 
+  const pickerSet = new Set(APP_PICKER_CURRENCIES)
   const priorSource = baseline.sources.find((source) => source.kind === 'latest_prior_archive')
   if (priorDate) {
     ensure(priorSource?.date === priorDate, `trusted currency baseline must identify latest prior archive ${priorDate}`)
-    const priorCodes = snapshotCurrencyCodes(priorSnapshot)
+    const allPriorCodes = snapshotCurrencyCodes(priorSnapshot)
+    const sameSource = (priorSnapshot?.publishedSource ?? null) === publishedSource
+    const expectedPriorCodes = sameSource
+      ? allPriorCodes
+      : allPriorCodes.filter((code) => pickerSet.has(code))
     ensure(
-      arraysEqual(priorSource.currencyCodes, priorCodes),
+      arraysEqual(priorSource.currencyCodes, expectedPriorCodes),
       `trusted currency baseline metadata must contain all latest prior archive codes from ${priorDate}`
     )
   } else {
@@ -1526,11 +1602,15 @@ function validateTrustedCurrencyBaseline({
       sameDaySource?.date === snapshotDate,
       `trusted currency baseline must identify committed same-day archive ${snapshotDate}`
     )
-    const sameDayCodes = Object.keys(sameDayCommittedSnapshot.rates)
+    const allSameDayCodes = Object.keys(sameDayCommittedSnapshot.rates)
       .map((code) => code.toLowerCase())
       .sort((left, right) => left.localeCompare(right))
+    const sameSource = (sameDayCommittedSnapshot?.publishedSource ?? null) === publishedSource
+    const expectedSameDayCodes = sameSource
+      ? allSameDayCodes
+      : allSameDayCodes.filter((code) => pickerSet.has(code))
     ensure(
-      arraysEqual(sameDaySource.currencyCodes, sameDayCodes),
+      arraysEqual(sameDaySource.currencyCodes, expectedSameDayCodes),
       `trusted currency baseline metadata must exactly match committed same-day archive codes from ${snapshotDate}`
     )
   } else {

@@ -26,7 +26,6 @@
     }
   ],
   "vars": {
-    "ASSET_BASE_URL": "https://fx-archive.resplit.app",
     "FX_STORAGE_FORMAT": "compact",
     "SENTRY_ENVIRONMENT": "production",
     "SENTRY_TRACES_RATE": "0.05"

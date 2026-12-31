@@ -11,7 +11,6 @@ import crossRate from '../../scripts/lib/cross-rate.js'
 
 const { computeExactCrossRate } = crossRate
 
-const DEFAULT_ASSET_BASE_URL = 'https://fx-archive.resplit.app'
 const DEFAULT_STORAGE_FORMAT = 'compact'
 
 export const DAY_MS = 86_400_000
@@ -106,8 +105,11 @@ export { DEFAULT_FX_FETCH_TIMEOUT_MS, MAX_FX_JSON_BYTES }
 
 function resolveStore({ store, baseUrl, fetchImpl, storageFormat }) {
   if (store) return store
+  if (typeof baseUrl !== 'string' || baseUrl.trim().length === 0) {
+    throw new Error('FX archive store or ASSET_BASE_URL is required')
+  }
   return createHttpArchiveStore({
-    baseUrl: baseUrl || DEFAULT_ASSET_BASE_URL,
+    baseUrl,
     fetchImpl,
     format: storageFormat || DEFAULT_STORAGE_FORMAT,
   })
@@ -135,7 +137,7 @@ async function loadManifestOrThrow(store) {
  */
 export async function fetchArchiveManifest({
   fetchImpl = fetch,
-  baseUrl = DEFAULT_ASSET_BASE_URL,
+  baseUrl = '',
   store = null,
   storageFormat = DEFAULT_STORAGE_FORMAT,
 } = {}) {
@@ -162,7 +164,7 @@ export async function buildFxQuoteResponse({
   to,
   date,
   fetchImpl = fetch,
-  baseUrl = DEFAULT_ASSET_BASE_URL,
+  baseUrl = '',
   store = null,
   storageFormat = DEFAULT_STORAGE_FORMAT,
 }) {
@@ -288,7 +290,7 @@ export async function buildFxHistoryResponse({
   start,
   end,
   fetchImpl = fetch,
-  baseUrl = DEFAULT_ASSET_BASE_URL,
+  baseUrl = '',
   store = null,
   storageFormat = DEFAULT_STORAGE_FORMAT,
 }) {

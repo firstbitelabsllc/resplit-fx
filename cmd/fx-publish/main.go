@@ -40,7 +40,7 @@ const (
 	envMinAgree   = "FX_MIN_AGREE"
 	envMaxRateAge = "FX_MAX_RATE_AGE"
 
-	defaultMinAgree   = 2
+	defaultMinAgree   = 1
 	fxPublishService  = "fx-publish"
 	shutdownGracePeri = 10 * time.Second
 	// jobDeadline bounds the whole publish run so a hung provider can't keep a
@@ -85,8 +85,10 @@ func run(logger *slog.Logger) error {
 	}
 
 	cfg := fx.PublishConfig{
-		MinAgree:   minAgreeFromEnv(),
-		MaxRateAge: maxRateAgeFromEnv(),
+		MinAgree:                minAgreeFromEnv(),
+		MaxRateAge:              maxRateAgeFromEnv(),
+		RequirePickerCurrencies: true,
+		ForbidSources:           []string{"er-api"},
 	}
 
 	// Cloud Run Jobs deliver SIGTERM on shutdown; bound the run with both a
@@ -96,7 +98,6 @@ func run(logger *slog.Logger) error {
 
 	httpClient := &http.Client{Timeout: fetchTimeout}
 	sources := []fx.Source{
-		fx.NewERAPISource(httpClient),
 		fx.NewFrankfurterSource(httpClient),
 	}
 
@@ -169,7 +170,7 @@ func setSourceAvailability(ctx context.Context, tel *obs.Telemetry, available []
 	for _, source := range available {
 		set[source] = struct{}{}
 	}
-	for _, source := range []string{"er-api", "frankfurter"} {
+	for _, source := range []string{fx.FrankfurterSourceID} {
 		_, ok := set[source]
 		tel.SetFXSourceAvailable(ctx, source, ok)
 	}

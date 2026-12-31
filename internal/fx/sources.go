@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -104,19 +107,34 @@ func (s *ERAPISource) Fetch(ctx context.Context) (SourceSnapshot, error) {
 	}, nil
 }
 
-// --- frankfurter.app (ECB) ----------------------------------------------------
+// --- frankfurter.dev v2 (blended rates only) ----------------------------------
 
-// frankfurterDefaultURL is the EUR-base latest endpoint backed by ECB reference
-// rates. Frankfurter is EUR-base by default, so no base param is needed.
-const frankfurterDefaultURL = "https://api.frankfurter.app/latest?base=EUR"
+// FrankfurterSourceID is the canonical source identifier written to published
+// snapshots and manifests.
+const FrankfurterSourceID = "frankfurter-v2"
 
-// FrankfurterSource fetches EUR-base ECB reference rates from frankfurter.app.
+// AppPickerCurrencies lists all 47 currencies in the Resplit app picker
+// (including EUR = 1.0). Every published daily table must cover all 47.
+var AppPickerCurrencies = []string{
+	"AED", "ARS", "AUD", "BDT", "BHD", "BRL", "CAD", "CHF", "CLP", "CNY",
+	"COP", "CZK", "DKK", "EGP", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS",
+	"INR", "ISK", "JPY", "KRW", "KWD", "LKR", "MAD", "MXN", "MYR", "NOK",
+	"NZD", "OMR", "PEN", "PHP", "PKR", "PLN", "QAR", "RON", "SAR", "SEK",
+	"SGD", "THB", "TRY", "TWD", "USD", "VND", "ZAR",
+}
+
+// frankfurterDefaultURL is the Frankfurter v2 blended EUR-base endpoint for
+// the 46 non-EUR app picker currencies. It never requests `expand=providers`.
+const frankfurterDefaultURL = "https://api.frankfurter.dev/v2/rates?base=EUR&quotes=AED,ARS,AUD,BDT,BHD,BRL,CAD,CHF,CLP,CNY,COP,CZK,DKK,EGP,GBP,HKD,HUF,IDR,ILS,INR,ISK,JPY,KRW,KWD,LKR,MAD,MXN,MYR,NOK,NZD,OMR,PEN,PHP,PKR,PLN,QAR,RON,SAR,SEK,SGD,THB,TRY,TWD,USD,VND,ZAR"
+
+// FrankfurterSource fetches EUR-base blended rates from Frankfurter v2.
+// Per-bank provider breakdowns (`expand=providers`) are strictly forbidden.
 type FrankfurterSource struct {
 	Client HTTPDoer
 	URL    string // overridable for tests; defaults to frankfurterDefaultURL.
 }
 
-// NewFrankfurterSource builds a frankfurter.app/ECB source over the given doer.
+// NewFrankfurterSource builds a Frankfurter v2 blended source over the given doer.
 func NewFrankfurterSource(client HTTPDoer) *FrankfurterSource {
 	if client == nil {
 		client = defaultHTTPClient
@@ -124,45 +142,125 @@ func NewFrankfurterSource(client HTTPDoer) *FrankfurterSource {
 	return &FrankfurterSource{Client: client, URL: frankfurterDefaultURL}
 }
 
-// frankfurterResponse is the subset of the frankfurter.app payload we consume.
-type frankfurterResponse struct {
-	Base  string             `json:"base"`
-	Date  string             `json:"date"`
-	Rates map[string]float64 `json:"rates"`
+// assertFrankfurterBlendedURL rejects any URL requesting per-provider rates
+// (`expand=...` or `/providers`).
+func assertFrankfurterBlendedURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("frankfurter-v2: invalid URL %q: %w", rawURL, err)
+	}
+	for k := range parsed.Query() {
+		if strings.EqualFold(k, "expand") {
+			return fmt.Errorf("frankfurter-v2: expand parameter is forbidden; only blended rates may be published")
+		}
+	}
+	if strings.Contains(strings.ToLower(parsed.Path), "/providers") {
+		return fmt.Errorf("frankfurter-v2: provider endpoint is forbidden; only blended rates may be published")
+	}
+	return nil
 }
 
-// Fetch implements Source.
+// frankfurterV2Row is one blended quote entry from GET /v2/rates?base=EUR.
+type frankfurterV2Row struct {
+	Date  string  `json:"date"`
+	Base  string  `json:"base"`
+	Quote string  `json:"quote"`
+	Rate  float64 `json:"rate"`
+}
+
+// Fetch implements Source for Frankfurter v2 blended rates.
 func (s *FrankfurterSource) Fetch(ctx context.Context) (SourceSnapshot, error) {
-	url := s.URL
-	if url == "" {
-		url = frankfurterDefaultURL
+	reqURL := s.URL
+	if reqURL == "" {
+		reqURL = frankfurterDefaultURL
 	}
-	body, err := getJSON(ctx, s.Client, url)
+	if err := assertFrankfurterBlendedURL(reqURL); err != nil {
+		return SourceSnapshot{}, err
+	}
+	body, err := getJSON(ctx, s.Client, reqURL)
 	if err != nil {
-		return SourceSnapshot{}, fmt.Errorf("frankfurter: %w", err)
+		return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: %w", err)
 	}
 
-	var raw frankfurterResponse
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return SourceSnapshot{}, fmt.Errorf("frankfurter: decode: %w", err)
+	var rawRows []map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rawRows); err != nil {
+		return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: decode array: %w", err)
 	}
-	if base := strings.ToUpper(raw.Base); base != "" && base != "EUR" {
-		return SourceSnapshot{}, fmt.Errorf("frankfurter: unexpected base %q, want EUR", base)
-	}
-	if len(raw.Rates) == 0 {
-		return SourceSnapshot{}, fmt.Errorf("frankfurter: empty rate table")
+	if len(rawRows) == 0 {
+		return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: empty rate table")
 	}
 
-	rates := upperKeys(raw.Rates)
-	// Frankfurter omits the base from its own rate table; make EUR explicit so a
-	// per-currency loop over reconciled rates includes the identity entry.
-	if _, ok := rates["EUR"]; !ok {
-		rates["EUR"] = 1
+	rates := make(map[string]float64, len(rawRows)+1)
+	var minDate, maxDate string
+	for _, rawObj := range rawRows {
+		if _, hasProviders := rawObj["providers"]; hasProviders {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: per-provider rate data is forbidden; only blended rates may be published")
+		}
+		if _, hasProvider := rawObj["provider"]; hasProvider {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: per-provider rate data is forbidden; only blended rates may be published")
+		}
+		reencoded, err := json.Marshal(rawObj)
+		if err != nil {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: marshal row: %w", err)
+		}
+		var row frankfurterV2Row
+		if err := json.Unmarshal(reencoded, &row); err != nil {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: decode row: %w", err)
+		}
+		if base := strings.ToUpper(strings.TrimSpace(row.Base)); base != "EUR" {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: unexpected base %q, want EUR", row.Base)
+		}
+		if _, err := time.Parse("2006-01-02", row.Date); err != nil {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: invalid row date %q", row.Date)
+		}
+		quote := strings.ToUpper(strings.TrimSpace(row.Quote))
+		if len(quote) != 3 {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: invalid quote currency %q", row.Quote)
+		}
+		if _, dup := rates[quote]; dup {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: duplicate quote currency %q", quote)
+		}
+		if row.Rate <= 0 || math.IsNaN(row.Rate) || math.IsInf(row.Rate, 0) {
+			return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: invalid non-positive rate %g for %s", row.Rate, quote)
+		}
+		if quote == "EUR" {
+			if math.Abs(row.Rate-1) > 1e-9 {
+				return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: EUR self-rate must equal 1, got %g", row.Rate)
+			}
+			rates["EUR"] = 1
+			continue
+		}
+		rates[quote] = row.Rate
+		if minDate == "" || row.Date < minDate {
+			minDate = row.Date
+		}
+		if maxDate == "" || row.Date > maxDate {
+			maxDate = row.Date
+		}
+	}
+
+	if minDate == "" {
+		return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: empty non-base rate table")
+	}
+	if minDate != maxDate {
+		return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: mixed upstream dates %s..%s; refusing to relabel rates", minDate, maxDate)
+	}
+
+	rates["EUR"] = 1
+	var missing []string
+	for _, code := range AppPickerCurrencies {
+		if _, ok := rates[code]; !ok {
+			missing = append(missing, code)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return SourceSnapshot{}, fmt.Errorf("frankfurter-v2: missing required picker currencies: %s", strings.Join(missing, ", "))
 	}
 
 	return SourceSnapshot{
-		Source: "frankfurter",
-		Date:   raw.Date, // already ISO-8601 (YYYY-MM-DD)
+		Source: FrankfurterSourceID,
+		Date:   minDate,
 		Rates:  rates,
 	}, nil
 }

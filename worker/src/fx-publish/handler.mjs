@@ -39,6 +39,7 @@ export function createHandler({
       fetchImpl,
       store: createStore(env),
       dryRun: env.FX_PUBLISH_DRY_RUN === '1',
+      enablePrivateErApiCheck: env.FX_ENABLE_ER_API_CROSS_CHECK === '1',
       telemetry,
       capture: monitoring.capture,
       log: (message) => monitoring.log('info', 'currency_publish_progress', { message }),
@@ -111,13 +112,14 @@ export function createHandler({
               day: publishDate,
               signal: 'fx_upstream_overdue',
               error: new Error(
-                `FX table for ${publishDate} still not posted by er-api at ${formatUtcHour(UPSTREAM_OVERDUE_HOUR_UTC)}; serving ${priorDate}`
+                `FX table for ${publishDate} still not posted by Frankfurter v2 at ${formatUtcHour(UPSTREAM_OVERDUE_HOUR_UTC)}; serving ${priorDate}`
               ),
               context: {
                 workflow: 'daily_publish',
                 publish_date: publishDate,
                 scheduled_hour_utc: scheduledHourUtc,
                 upstream_date: telemetry.upstreamDate ?? null,
+                lagged_currencies: telemetry.laggedCurrencies ?? [],
                 served_production: telemetry.served?.production ?? null,
               },
             })

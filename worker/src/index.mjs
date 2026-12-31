@@ -33,7 +33,6 @@ import {
 import { attachRequestCorrelationHeaders, resolveRequestId } from './request-id.mjs'
 import { observeRequest, withFallbackLeg } from './request-observability.mjs'
 
-const ASSET_BASE_URL = 'https://fx-archive.resplit.app'
 const DEFAULT_STORAGE_FORMAT = 'compact'
 const QUOTE_HISTORY_CACHE_CONTROL = 'public, s-maxage=3600, stale-while-revalidate=86400'
 const r2StoreCache = new WeakMap()
@@ -44,7 +43,7 @@ function resolveFxStoreOptions(env, { bypassCache = false } = {}) {
   // so operators have an instant env-var rollback without unbinding R2.
   if (explicitFormat === 'legacy') {
     return {
-      baseUrl: env?.ASSET_BASE_URL || ASSET_BASE_URL,
+      baseUrl: env?.ASSET_BASE_URL || '',
       storageFormat: 'legacy',
     }
   }
@@ -63,7 +62,7 @@ function resolveFxStoreOptions(env, { bypassCache = false } = {}) {
     ? 'compact'
     : DEFAULT_STORAGE_FORMAT
   return {
-    baseUrl: env?.ASSET_BASE_URL || ASSET_BASE_URL,
+    baseUrl: env?.ASSET_BASE_URL || '',
     storageFormat,
   }
 }

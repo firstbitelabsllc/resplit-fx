@@ -14,22 +14,21 @@ Resplit FX stores **one compact SHA-256-hashed EUR-base snapshot per day (~4 KB/
 
 - **Compact R2 canonical data model (`compact-v2`):** Eliminates the legacy 1,471-file / 53 MB precomputed N x N matrix. Each daily publish writes 6 objects using a linearizable commit protocol: immutable `snapshots/YYYY-MM-DD.json` (~4 KB) and content-addressed immutable `archive-years/YYYY.<sha16>.json`, followed by an atomic ETag compare-and-swap (CAS) commit of `archive-manifest.json`, and finally derived aliases (`latest.json`, unversioned `archive-years/YYYY.json`, `meta.json`) with automatic self-heal on retry.
 - **Cryptographic integrity and immutability:** Every snapshot carries a deterministic canonical SHA-256 digest (`computeSnapshotSha256`) pinned in `archive-manifest.json` (`latestSha256`, `snapshotDigests`, `yearKeys`, `yearDigests`). Daily snapshots and content-addressed year bundles write with `onlyIf: { etagDoesNotMatch: '*' }` so committed history is immutable and split-brain-free.
-- **Multi-source reconciliation and bounded quarantine:** Authoritative `open.er-api.com` EUR rates are cross-checked against `frankfurter.app` (ECB, 96h freshness, >5% disagreement refuses). Bounded non-core anomaly quarantine carries forward up to 3 non-core >2x jumps on day 1 with a warning. From consecutive day 2 the bad currency is left out, the rest publish, and an error alert names it every day; quotes for it answer with the last archived day as `prior_day_fallback`. It returns when the upstream is back within 2x of its last archived rate or a fresh Frankfurter table agrees within 5% (Frankfurter lists only major currencies today, so a real minor revaluation needs a reviewed change). A protected core currency or a fourth bad currency refuses the whole table.
-- **Edge-computed Worker gateway with isolate caching:** Serves `/health`, `/quote`, `/history`, `/coverage`, and `/cron/fx-canary` (`s-maxage=3600, stale-while-revalidate=86400`) over R2 `FX_ARCHIVE` (or compact HTTP custom domain) with bounded isolate RAM caching keyed by `yearDigests` and explicit `exact`, `prior_day_fallback`, and `today_fallback` provenance.
+- **Frankfurter v2 blended primary source and safety guards:** Authoritative `api.frankfurter.dev/v2/rates` blended EUR rates cover all 47 app picker currencies (`EUR` fixed at `1.0`), never requesting or publishing per-provider figures (`expand=providers`) and never falling back to `open.er-api.com`. A missing, zero, negative, non-finite, or >2x jumping picker currency stops publishing for the day and raises the existing Sentry alarm. Old archive days are immutable; each new day carries `publishedSource` and `upstreamDate` with zero date relabelling. Optional `er-api` comparison is private-only (never published).
+- **Edge-computed Worker gateway with isolate caching:** Serves `/health`, `/quote`, `/history`, `/coverage`, and `/cron/fx-canary` (`s-maxage=3600, stale-while-revalidate=86400`) over the private R2 `FX_ARCHIVE` binding with bounded isolate RAM caching keyed by `yearDigests` and explicit `exact`, `prior_day_fallback`, and `today_fallback` provenance.
 - **Atomic multi-date backfill and zero-downtime migration:** `runCompactRangeBackfill` validates and inserts missing historical days (saved upstream or audited recovery dispositions) in one atomic CAS commit without moving `latest.json` backward. `scripts/fx-migrate-to-r2.mjs` migrates legacy Pages archives with 0-ULP bit-exact parity verification.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  subgraph Sources["Upstream EUR Feeds"]
-    ER["open.er-api.com"]
-    ECB["frankfurter.app (ECB)"]
+  subgraph Sources["Upstream EUR Feed"]
+    FF["api.frankfurter.dev/v2 (blended)"]
   end
 
   subgraph WritePath["Write Path (Isolated Credentials)"]
     CronPub["Cloudflare Cron Publisher (resplit-fx-publish-compact)"]
-    GoPub["Go Quorum Publisher (cmd/fx-publish)"]
+    GoPub["Go Publisher (cmd/fx-publish)"]
   end
 
   subgraph Storage["Compact Canonical Storage (Cloudflare R2: resplit-fx-archive)"]
@@ -43,15 +42,13 @@ flowchart LR
     Canary["Daily Canary Cron (13:00 UTC)"]
   end
 
-  ER --> CronPub
-  ECB --> CronPub
-  ER --> GoPub
-  ECB --> GoPub
+  FF --> CronPub
+  FF --> GoPub
 
-  CronPub -->|"reconcile + quarantine + SHA-256 + ETag CAS"| Snaps
+  CronPub -->|"validate 47 picker + SHA-256 + ETag CAS"| Snaps
   CronPub --> Years
   CronPub --> Latest
-  GoPub -->|"2-of-N quorum, 0.5% tolerance"| Storage
+  GoPub -->|"blended validation + compact SHA-256"| Storage
 
   Storage -->|"R2 binding + isolate cache + edge to/from math"| Worker
   Canary -.->|"/cron/fx-canary"| Worker

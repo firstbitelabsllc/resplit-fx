@@ -393,25 +393,30 @@ test('parseErApiSnapshot strips non-positive and non-numeric rates and refuses u
   )
 })
 
-test('parseFrankfurterSnapshot strips non-positive and non-numeric provider rates', () => {
-  const snapshot = parseFrankfurterSnapshot(
-    {
-      base: 'EUR',
-      date: '2026-11-19',
-      rates: {
-        USD: 1.1,
-        ZERO: 0,
-        NEG: -0.5,
-        NAN: Number.NaN,
-        STR: 'N/A',
-      },
-    },
-    { minCurrencies: 2 }
+test('parseFrankfurterSnapshot refuses non-positive, non-numeric, and per-provider rates', () => {
+  const valid = parseFrankfurterSnapshot(
+    [
+      { date: '2026-11-19', base: 'EUR', quote: 'USD', rate: 1.1 },
+    ],
+    { minCurrencies: 2, requiredCurrencies: ['eur', 'usd'] }
   )
 
-  assert.equal(snapshot.source, 'frankfurter')
-  assert.equal(snapshot.date, '2026-11-19')
-  assert.deepEqual(snapshot.rates, { eur: 1, usd: 1.1 })
+  assert.equal(valid.source, 'frankfurter-v2')
+  assert.equal(valid.date, '2026-11-19')
+  assert.deepEqual(valid.rates, { eur: 1, usd: 1.1 })
+
+  for (const badRate of [0, -0.5, Number.NaN, 'N/A']) {
+    assert.throws(
+      () => parseFrankfurterSnapshot(
+        [
+          { date: '2026-11-19', base: 'EUR', quote: 'USD', rate: 1.1 },
+          { date: '2026-11-19', base: 'EUR', quote: 'JPY', rate: badRate },
+        ],
+        { minCurrencies: 2, requiredCurrencies: ['eur', 'usd'] }
+      ),
+      /non-positive rate/
+    )
+  }
 })
 
 // --- B12: computeCrossRate must keep precision for very small cross rates ---

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -55,13 +56,15 @@ const (
 // Edge readers compute any from->to pair via CrossRate(Rates, from, to) with
 // 0-ULP IEEE-754 parity against PrecomputeObjects.
 type CompactSnapshot struct {
-	SchemaVersion int                `json:"schemaVersion"`
-	Date          string             `json:"date"`
-	Base          string             `json:"base"`
-	Rates         map[string]float64 `json:"rates"`
-	SHA256        string             `json:"sha256"`
-	GeneratedAt   string             `json:"generatedAt,omitempty"`
-	Sources       []string           `json:"sources,omitempty"`
+	SchemaVersion   int                `json:"schemaVersion"`
+	Date            string             `json:"date"`
+	Base            string             `json:"base"`
+	Rates           map[string]float64 `json:"rates"`
+	SHA256          string             `json:"sha256"`
+	GeneratedAt     string             `json:"generatedAt,omitempty"`
+	PublishedSource string             `json:"publishedSource,omitempty"`
+	UpstreamDate    string             `json:"upstreamDate,omitempty"`
+	Sources         []string           `json:"sources,omitempty"`
 }
 
 // CompactSnapshotPath returns the immutable daily snapshot key for a date.
@@ -112,6 +115,9 @@ func PublishCompact(ctx context.Context, sources []Source, w ObjectWriter, cfg P
 	}
 
 	snaps := fetchAll(ctx, sources)
+	if err := checkForbiddenSources(snaps, cfg.ForbidSources); err != nil {
+		return PublishResult{}, err
+	}
 	fetched := snapshotSources(snaps)
 	fresh := freshSnapshots(snaps, cfg.now(), cfg.maxRateAge(), cfg.allowUndatedSet())
 	freshSources := snapshotSources(fresh)
@@ -131,6 +137,9 @@ func PublishCompact(ctx context.Context, sources []Source, w ObjectWriter, cfg P
 	}
 	if len(rates) == 0 {
 		return PublishResult{Sources: freshSources}, ErrEmptyReconcile
+	}
+	if err := validatePublishedRates(rates, cfg); err != nil {
+		return PublishResult{Sources: freshSources}, err
 	}
 
 	date := reconciledDate(fresh)
@@ -154,26 +163,35 @@ func PublishCompact(ctx context.Context, sources []Source, w ObjectWriter, cfg P
 		return PublishResult{Sources: freshSources}, fmt.Errorf("fx: digest: %w", err)
 	}
 
+	publishedSource := ""
+	if len(freshSources) == 1 {
+		publishedSource = freshSources[0]
+	}
+
 	snapshotBody, err := json.Marshal(CompactSnapshot{
-		SchemaVersion: CompactSchemaVersion,
-		Date:          date,
-		Base:          "eur",
-		Rates:         lowerRates,
-		SHA256:        digest,
-		Sources:       freshSources,
+		SchemaVersion:   CompactSchemaVersion,
+		Date:            date,
+		Base:            "eur",
+		Rates:           lowerRates,
+		SHA256:          digest,
+		PublishedSource: publishedSource,
+		UpstreamDate:    date,
+		Sources:         freshSources,
 	})
 	if err != nil {
 		return PublishResult{Sources: freshSources}, fmt.Errorf("fx: marshal snapshot: %w", err)
 	}
 
 	latestBody, err := json.Marshal(CompactSnapshot{
-		SchemaVersion: CompactSchemaVersion,
-		Date:          date,
-		Base:          "eur",
-		Rates:         lowerRates,
-		SHA256:        digest,
-		GeneratedAt:   generatedAt,
-		Sources:       freshSources,
+		SchemaVersion:   CompactSchemaVersion,
+		Date:            date,
+		Base:            "eur",
+		Rates:           lowerRates,
+		SHA256:          digest,
+		GeneratedAt:     generatedAt,
+		PublishedSource: publishedSource,
+		UpstreamDate:    date,
+		Sources:         freshSources,
 	})
 	if err != nil {
 		return PublishResult{Sources: freshSources}, fmt.Errorf("fx: marshal latest: %w", err)
@@ -230,6 +248,21 @@ var ErrStaleGate = errors.New("fx: freshness gate failed")
 // (nothing passed quorum), which would yield an empty/garbage artifact set.
 var ErrEmptyReconcile = errors.New("fx: reconciliation produced no rates")
 
+// ErrForbiddenSource is returned when a non-publishable source (such as er-api)
+// is passed to a publisher configured to forbid it.
+var ErrForbiddenSource = errors.New("fx: forbidden publish source")
+
+// ErrMissingPickerCurrency is returned when RequirePickerCurrencies is enabled
+// and one or more of the 47 app picker currencies are absent.
+var ErrMissingPickerCurrency = errors.New("fx: missing required picker currency")
+
+// ErrAbsurdJump is returned when a rate moves more than MaxRateJumpRatio vs
+// PriorRates.
+var ErrAbsurdJump = errors.New("fx: absurd rate jump")
+
+// DefaultMaxRateJumpRatio is the maximum allowed single-day ratio move vs prior.
+const DefaultMaxRateJumpRatio = 2.0
+
 // PartialPublishError is returned by PublishLatest when artifact upload fails
 // or is cancelled during the write phase. Because GCS has no cross-object
 // transaction, callers can inspect WrittenPaths, FailedPath, and RemainingPaths
@@ -269,6 +302,22 @@ type PublishConfig struct {
 	// gate when their snapshot Date is blank or unparseable. Empty/nil fails
 	// closed on every missing or unparseable snapshot date.
 	AllowUndatedSources []string
+
+	// RequirePickerCurrencies enforces that all 47 app picker currencies are
+	// present with finite positive rates and EUR == 1.0 before writing anything.
+	RequirePickerCurrencies bool
+
+	// ForbidSources rejects publishing if any fetched snapshot comes from a
+	// forbidden source id (for example "er-api").
+	ForbidSources []string
+
+	// PriorRates, when non-nil, enables single-day jump sanity checks against
+	// the prior day's EUR-base rates (default max ratio 2.0x).
+	PriorRates map[string]float64
+
+	// MaxRateJumpRatio bounds the allowed ratio move vs PriorRates. Zero
+	// defaults to DefaultMaxRateJumpRatio (2.0).
+	MaxRateJumpRatio float64
 
 	// Now is injected for deterministic tests. Nil defaults to time.Now.
 	Now func() time.Time
@@ -374,6 +423,9 @@ func PublishLatest(ctx context.Context, sources []Source, w ObjectWriter, cfg Pu
 	}
 
 	snaps := fetchAll(ctx, sources)
+	if err := checkForbiddenSources(snaps, cfg.ForbidSources); err != nil {
+		return PublishResult{}, err
+	}
 	fetched := snapshotSources(snaps)
 	fresh := freshSnapshots(snaps, cfg.now(), cfg.maxRateAge(), cfg.allowUndatedSet())
 	freshSources := snapshotSources(fresh)
@@ -399,6 +451,9 @@ func PublishLatest(ctx context.Context, sources []Source, w ObjectWriter, cfg Pu
 	}
 	if len(rates) == 0 {
 		return PublishResult{Sources: freshSources}, ErrEmptyReconcile
+	}
+	if err := validatePublishedRates(rates, cfg); err != nil {
+		return PublishResult{Sources: freshSources}, err
 	}
 
 	date := reconciledDate(fresh)
@@ -661,4 +716,66 @@ func toLowerASCII(s string) string {
 		}
 	}
 	return string(b)
+}
+
+func checkForbiddenSources(snaps []SourceSnapshot, forbidden []string) error {
+	if len(forbidden) == 0 {
+		return nil
+	}
+	deny := make(map[string]struct{}, len(forbidden))
+	for _, s := range forbidden {
+		deny[strings.ToLower(strings.TrimSpace(s))] = struct{}{}
+	}
+	for _, snap := range snaps {
+		if _, blocked := deny[strings.ToLower(strings.TrimSpace(snap.Source))]; blocked {
+			return fmt.Errorf("%w: %q cannot be published", ErrForbiddenSource, snap.Source)
+		}
+	}
+	return nil
+}
+
+func validatePublishedRates(rates map[string]float64, cfg PublishConfig) error {
+	if eur, ok := rates["EUR"]; ok {
+		if math.IsNaN(eur) || math.IsInf(eur, 0) || math.Abs(eur-1) > 1e-9 {
+			return fmt.Errorf("fx: EUR self-rate must equal 1, got %g", eur)
+		}
+	}
+	if cfg.RequirePickerCurrencies {
+		var missing []string
+		for _, code := range AppPickerCurrencies {
+			if code == "EUR" {
+				continue
+			}
+			v, ok := rates[code]
+			if !ok || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+				missing = append(missing, code)
+			}
+		}
+		if len(missing) > 0 {
+			sort.Strings(missing)
+			return fmt.Errorf("%w: %s", ErrMissingPickerCurrency, strings.Join(missing, ", "))
+		}
+	}
+	if len(cfg.PriorRates) > 0 {
+		maxRatio := cfg.MaxRateJumpRatio
+		if maxRatio <= 1 {
+			maxRatio = DefaultMaxRateJumpRatio
+		}
+		var jumps []string
+		for code, rate := range rates {
+			prev, ok := cfg.PriorRates[code]
+			if !ok || prev <= 0 || rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+				continue
+			}
+			ratio := rate / prev
+			if ratio > maxRatio || ratio < 1/maxRatio {
+				jumps = append(jumps, fmt.Sprintf("%s %.6g->%.6g (%.2fx)", code, prev, rate, ratio))
+			}
+		}
+		if len(jumps) > 0 {
+			sort.Strings(jumps)
+			return fmt.Errorf("%w: %s", ErrAbsurdJump, strings.Join(jumps, ", "))
+		}
+	}
+	return nil
 }

@@ -522,8 +522,7 @@ export function createR2ArchiveStore(bucket, { maxBytes = MAX_FX_JSON_BYTES } = 
 
 /**
  * Read-only HTTP archive store supporting BOTH:
- *   - `format: 'compact'` (off-the-fork compact EUR-base layout on an R2 custom
- *     domain like `https://fx-archive.resplit.app` or clean compact CDN)
+ *   - `format: 'compact'` (compact EUR-base layout on an explicit HTTP mirror)
  *   - `format: 'legacy'` (transition-only compatibility with legacy Pages URLs)
  */
 export function createHttpArchiveStore({
