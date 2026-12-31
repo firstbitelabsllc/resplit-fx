@@ -45,6 +45,7 @@ Stage the verified compact object tree to a temporary directory and upload to R2
 ```bash
 set -euo pipefail
 : "${R2_BUCKET:?set to a new empty bucket}"
+[ "$R2_BUCKET" != "resplit-fx-archive" ] || { echo "Refusing to overwrite seeded resplit-fx-archive" >&2; exit 1; }
 STAGE=$(mktemp -d)
 node scripts/fx-migrate-to-r2.mjs --legacy-base https://resplit-currency-api.pages.dev --out-dir "$STAGE"
 
