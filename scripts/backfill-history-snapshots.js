@@ -39,7 +39,7 @@ async function main({
   fsImpl = fs,
 } = {}) {
   const options = parseArgs(argv)
-  const requiredCodes = loadRequiredCodes(path.resolve(cwd, options.reference))
+  const requiredCodes = loadRequiredCodes(path.resolve(cwd, options.reference), fsImpl)
   const outputDir = path.resolve(cwd, options.outputDir)
 
   const snapshots = []
@@ -50,6 +50,7 @@ async function main({
         planPath: path.resolve(cwd, recoveryPath),
         partial: options.partial,
         requiredCodes,
+        fsImpl,
       }))
     } catch (error) {
       refusals.push(`${recoveryPath}: ${error.message}`)
@@ -153,8 +154,8 @@ function usage() {
   ].join('\n')
 }
 
-function loadRequiredCodes(referencePath) {
-  const reference = JSON.parse(fs.readFileSync(referencePath, 'utf8'))
+function loadRequiredCodes(referencePath, fsImpl = fs) {
+  const reference = JSON.parse(fsImpl.readFileSync(referencePath, 'utf8'))
   ensure(
     isIsoDate(reference?.date) && reference.base === 'eur' && isPlainObject(reference.rates),
     `Reference ${referencePath} must be a dated EUR-base archive snapshot`
@@ -170,8 +171,8 @@ function loadRequiredCodes(referencePath) {
   return codes
 }
 
-function buildRecoverySnapshot({ planPath, partial, requiredCodes }) {
-  const planBytes = fs.readFileSync(planPath)
+function buildRecoverySnapshot({ planPath, partial, requiredCodes, fsImpl = fs }) {
+  const planBytes = fsImpl.readFileSync(planPath)
   const plan = parseJson(planBytes, 'recovery plan')
   ensure(isPlainObject(plan), 'recovery plan must be a JSON object')
   const unsupported = Object.keys(plan).filter((key) => !PLAN_KEYS.includes(key))
@@ -188,7 +189,11 @@ function buildRecoverySnapshot({ planPath, partial, requiredCodes }) {
       : 'per-code dispositions require explicit --partial'
   )
 
-  const sourceBytes = fs.readFileSync(path.resolve(path.dirname(planPath), plan.source.file))
+  ensure(
+    typeof plan.source.file === 'string' && plan.source.file.trim().length > 0 && !plan.source.file.includes('\0'),
+    'recovery plan source file must be a non-empty path'
+  )
+  const sourceBytes = fsImpl.readFileSync(path.resolve(path.dirname(planPath), plan.source.file))
   const sourceSha256 = sha256(sourceBytes)
   ensure(
     sourceSha256 === plan.source.sha256,
@@ -325,12 +330,28 @@ function inferCompleteDispositions(sourceRates, requiredCodes) {
 // link fails rather than replacing an existing snapshot, and a failure part way
 // through removes every file this batch created.
 function writeSnapshotsAtomically({ snapshots, outputDir, fsImpl = fs }) {
-  fsImpl.mkdirSync(outputDir, { recursive: true })
+  const resolvedOutDir = path.resolve(outputDir)
+  for (const snapshot of snapshots) {
+    ensure(
+      isIsoDate(snapshot?.date),
+      `snapshot date must be a valid yyyy-mm-dd date, got ${String(snapshot?.date)}`
+    )
+  }
+  fsImpl.mkdirSync(resolvedOutDir, { recursive: true })
+  if (typeof fsImpl.lstatSync === 'function' && fsImpl.lstatSync(resolvedOutDir).isSymbolicLink()) {
+    throw new Error(`Refusing to write snapshots into symlinked directory: ${resolvedOutDir}`)
+  }
   const created = []
   try {
     for (const snapshot of snapshots) {
-      const filePath = path.join(outputDir, `${snapshot.date}.json`)
-      const tempPath = path.join(outputDir, `.${snapshot.date}.json.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`)
+      const fileName = `${snapshot.date}.json`
+      const filePath = path.resolve(resolvedOutDir, fileName)
+      const rel = path.relative(resolvedOutDir, filePath)
+      ensure(
+        rel === fileName && !rel.startsWith('..') && !path.isAbsolute(rel),
+        `snapshot output path escapes output directory: ${snapshot.date}`
+      )
+      const tempPath = path.join(resolvedOutDir, `.${snapshot.date}.json.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`)
       try {
         fsImpl.writeFileSync(tempPath, `${JSON.stringify(snapshot, null, 2)}\n`, { flag: 'wx' })
         fsImpl.linkSync(tempPath, filePath)
