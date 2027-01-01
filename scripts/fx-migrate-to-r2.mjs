@@ -14,6 +14,7 @@
 // tree to disk (in linearizable upload order: immutable snapshots + immutable year
 // bundles -> archive-manifest.json commit -> derived aliases with latest.json last)
 // ready for `wrangler r2 object put` or R2 S3 bulk sync.
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -24,17 +25,74 @@ import {
 } from '../worker/src/fx-store.mjs'
 import { migrateLegacyPagesToCompactStore } from '../worker/src/fx-publish/compact-publish.mjs'
 
+function resolveSafeOutputPath(outDir, key) {
+  if (typeof key !== 'string' || key.length === 0 || key.includes('\0') || key.includes('\\') || key.startsWith('/')) {
+    throw new Error(`Invalid R2 output key: ${String(key)}`)
+  }
+  const segments = key.split('/')
+  if (segments.some((seg) => seg.length === 0 || seg === '.' || seg === '..')) {
+    throw new Error(`Invalid R2 output key: ${key}`)
+  }
+
+  const resolvedOutDir = path.resolve(outDir)
+  const resolvedDest = path.resolve(resolvedOutDir, ...segments)
+  const rel = path.relative(resolvedOutDir, resolvedDest)
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`R2 output key escapes output directory: ${key}`)
+  }
+  return { resolvedOutDir, resolvedDest, segments }
+}
+
+function assertNoSymlinkSegments(baseDir, segments) {
+  let cursor = baseDir
+  for (const seg of segments) {
+    cursor = path.join(cursor, seg)
+    let stat
+    try {
+      stat = fs.lstatSync(cursor)
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        continue
+      }
+      throw error
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symlinked path: ${cursor}`)
+    }
+  }
+}
+
 export function createDirectoryR2Store(outDir) {
   const bucket = createMemoryR2Bucket()
   const inner = createR2ArchiveStore(bucket)
   const writeOrder = []
 
   function persistKey(key, text) {
-    const dest = path.join(outDir, key)
-    fs.mkdirSync(path.dirname(dest), { recursive: true })
-    const tmp = `${dest}.tmp-${process.pid}`
-    fs.writeFileSync(tmp, text, 'utf8')
-    fs.renameSync(tmp, dest)
+    const { resolvedOutDir, resolvedDest, segments } = resolveSafeOutputPath(outDir, key)
+    fs.mkdirSync(resolvedOutDir, { recursive: true })
+    if (fs.lstatSync(resolvedOutDir).isSymbolicLink()) {
+      throw new Error(`Refusing to write to symlinked output directory: ${resolvedOutDir}`)
+    }
+    assertNoSymlinkSegments(resolvedOutDir, segments)
+
+    const parentDir = path.dirname(resolvedDest)
+    fs.mkdirSync(parentDir, { recursive: true })
+
+    const realOutDir = fs.realpathSync(resolvedOutDir)
+    const realParent = fs.realpathSync(parentDir)
+    const parentRel = path.relative(realOutDir, realParent)
+    if (parentRel === '..' || parentRel.startsWith(`..${path.sep}`) || path.isAbsolute(parentRel)) {
+      throw new Error(`R2 output directory escapes output root: ${key}`)
+    }
+
+    const tmp = `${resolvedDest}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+    try {
+      fs.writeFileSync(tmp, text, { encoding: 'utf8', flag: 'wx' })
+      fs.renameSync(tmp, resolvedDest)
+    } catch (error) {
+      fs.rmSync(tmp, { force: true })
+      throw error
+    }
     writeOrder.push(key)
   }
 
