@@ -184,6 +184,9 @@ func (t *Telemetry) Shutdown(ctx context.Context) error {
 // Setup never returns an error for the no-op path; it only errors if a supplied
 // exporter or the resource fails to construct.
 func Setup(ctx context.Context, cfg Config, exp Exporters) (*Telemetry, error) {
+	if exp == nil {
+		exp = NoopExporters()
+	}
 	res, err := newResource(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("obs: build resource: %w", err)
@@ -334,7 +337,11 @@ func (r *Recorder) RecordHTTPRequest(ctx context.Context, route string, statusCo
 		routeAttr,
 		attribute.String("status_class", statusClass(statusCode)),
 	))
-	r.httpDuration.Record(ctx, dur.Seconds(), metric.WithAttributes(routeAttr))
+	secs := dur.Seconds()
+	if secs < 0 {
+		secs = 0
+	}
+	r.httpDuration.Record(ctx, secs, metric.WithAttributes(routeAttr))
 }
 
 // SetFXSnapshotAge sets fx_snapshot_age_seconds to age. Wire this from the
@@ -387,27 +394,52 @@ func (r *Recorder) HTTPMiddleware(routeFn func(*http.Request) string) func(http.
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			start := time.Now()
 			sw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-			next.ServeHTTP(sw, req)
-			route := "unmatched"
-			if routeFn != nil {
-				if got := routeFn(req); got != "" {
-					route = got
+			panicked := true
+			defer func() {
+				status := sw.status
+				if panicked && !sw.wrote {
+					status = http.StatusInternalServerError
 				}
-			}
-			r.RecordHTTPRequest(req.Context(), route, sw.status, time.Since(start))
+				route := "unmatched"
+				if routeFn != nil {
+					if got := routeFn(req); got != "" {
+						route = got
+					}
+				}
+				r.RecordHTTPRequest(req.Context(), route, status, time.Since(start))
+			}()
+			next.ServeHTTP(sw, req)
+			panicked = false
 		})
 	}
 }
 
-// statusRecorder captures the response status code for the middleware.
+// statusRecorder captures the first committed response status code for the
+// middleware and exposes Unwrap for http.ResponseController.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	wrote  bool
 }
 
 func (w *statusRecorder) WriteHeader(code int) {
+	if w.wrote {
+		return
+	}
 	w.status = code
+	w.wrote = true
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusRecorder) Write(b []byte) (int, error) {
+	if !w.wrote {
+		w.wrote = true
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusRecorder) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // ---------------------------------------------------------------------------
