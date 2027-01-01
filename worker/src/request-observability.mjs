@@ -12,6 +12,9 @@ const LEGS = new Set([
 ])
 
 export function withFallbackLeg(response, leg) {
+  if (!response || typeof response !== 'object') {
+    return response
+  }
   outcomes.set(response, LEGS.has(leg) ? leg : 'none')
   return response
 }
@@ -23,20 +26,32 @@ export async function observeRequest(request, dispatch) {
   headers.set('x-resplit-trace-id', traceId)
   headers.set('x-request-id', traceId)
   const correlated = new Request(request, { headers })
-  const path = new URL(request.url).pathname
+  let path = 'unknown'
+  try {
+    path = new URL(request.url).pathname
+  } catch {
+    path = 'unknown'
+  }
   let response
   try {
     response = await dispatch(correlated)
-    return attachRequestCorrelationHeaders(response, traceId)
+    const correlatedResponse = attachRequestCorrelationHeaders(response, traceId)
+    if (correlatedResponse !== response && response && typeof response === 'object' && outcomes.has(response)) {
+      outcomes.set(correlatedResponse, outcomes.get(response))
+    }
+    return correlatedResponse
   } finally {
     try {
+      const fallbackLeg = response && typeof response === 'object'
+        ? (outcomes.get(response) ?? 'none')
+        : 'none'
       console.log(JSON.stringify({
         signal: 'request_completed',
         trace_id: traceId,
         route: ROUTES.has(path) ? path : 'unknown',
         status: response?.status ?? 500,
         duration_ms: Math.max(0, Math.round(performance.now() - startedAt)),
-        fallback_leg: outcomes.get(response) ?? 'none',
+        fallback_leg: fallbackLeg,
       }))
     } catch {
       // Observability cannot replace the response, including on sink failure.

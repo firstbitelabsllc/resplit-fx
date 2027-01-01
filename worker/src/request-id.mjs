@@ -43,15 +43,64 @@ export function requestCorrelationHeaders(requestId) {
 }
 
 /**
+ * Merge required exposed header names into any existing Access-Control-Expose-Headers
+ * value without duplicating entries or clobbering route-specific headers.
+ *
+ * @param {string | null} existing
+ * @param {string} required
+ * @returns {string}
+ */
+function mergeExposeHeaders(existing, required) {
+  if (!existing || !existing.trim()) {
+    return required
+  }
+  const seen = new Set()
+  const merged = []
+  for (const raw of `${existing}, ${required}`.split(',')) {
+    const name = raw.trim()
+    if (!name) continue
+    const lower = name.toLowerCase()
+    if (seen.has(lower)) continue
+    seen.add(lower)
+    merged.push(name)
+  }
+  return merged.join(', ')
+}
+
+/**
+ * @param {Headers} headers
+ * @param {string} requestId
+ */
+function applyCorrelationHeaders(headers, requestId) {
+  headers.set(REQUEST_ID_HEADER, requestId)
+  headers.set(RESPLIT_TRACE_ID_HEADER, requestId)
+  headers.set(
+    'Access-Control-Expose-Headers',
+    mergeExposeHeaders(headers.get('Access-Control-Expose-Headers'), CORRELATION_EXPOSE_HEADERS)
+  )
+}
+
+/**
  * @param {Response} response
  * @param {string} requestId
  * @returns {Response}
  */
 export function attachRequestCorrelationHeaders(response, requestId) {
-  for (const [header, value] of Object.entries(requestCorrelationHeaders(requestId))) {
-    response.headers.set(header, value)
+  try {
+    applyCorrelationHeaders(response.headers, requestId)
+    return response
+  } catch (error) {
+    if (!(error instanceof TypeError)) {
+      throw error
+    }
+    const headers = new Headers(response.headers)
+    applyCorrelationHeaders(headers, requestId)
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
   }
-  return response
 }
 
 /**
