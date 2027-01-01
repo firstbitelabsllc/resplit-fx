@@ -3,9 +3,11 @@ package fx
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,5 +77,72 @@ func TestPublishLatestIgnoresNilSourceWithoutPanicking(t *testing.T) {
 	}
 	if res.CurrencyCount != 3 {
 		t.Fatalf("CurrencyCount = %d, want 3", res.CurrencyCount)
+	}
+}
+
+func TestReconcileRejectsAmbiguousEqualSizeSplit(t *testing.T) {
+	// Four sources split 2-vs-2: neither cluster has a unique plurality,
+	// so USD must fail quorum rather than silently picking the lower cluster.
+	rates, failed, err := Reconcile([]SourceSnapshot{
+		{Source: "a", Rates: map[string]float64{"USD": 1.00, "EUR": 1.0}},
+		{Source: "b", Rates: map[string]float64{"USD": 1.00, "EUR": 1.0}},
+		{Source: "c", Rates: map[string]float64{"USD": 2.00, "EUR": 1.0}},
+		{Source: "d", Rates: map[string]float64{"USD": 2.00, "EUR": 1.0}},
+	}, 2)
+	if err != nil {
+		t.Fatalf("Reconcile returned unexpected error: %v", err)
+	}
+	if got, ok := rates["USD"]; ok {
+		t.Fatalf("2-vs-2 split unexpectedly passed quorum with USD=%g", got)
+	}
+	if !slices.Contains(failed, "USD") {
+		t.Fatalf("USD missing from failed=%v on 2-vs-2 split", failed)
+	}
+	if rates["EUR"] != 1.0 {
+		t.Fatalf("uncontested EUR = %g, want 1.0", rates["EUR"])
+	}
+}
+
+func TestReconcileRejectsOverlappingEqualSizeTieAndAcceptsUniqueMajority(t *testing.T) {
+	// Sliding tie: [1.000, 1.008] and [1.008, 1.016] each agree internally
+	// within 0.5% of their own median, while the full triple exceeds 0.5%.
+	rates, failed, err := Reconcile([]SourceSnapshot{
+		{Source: "a", Rates: map[string]float64{"USD": 1.000}},
+		{Source: "b", Rates: map[string]float64{"USD": 1.008}},
+		{Source: "c", Rates: map[string]float64{"USD": 1.016}},
+	}, 2)
+	if err != nil {
+		t.Fatalf("Reconcile returned unexpected error: %v", err)
+	}
+	if got, ok := rates["USD"]; ok {
+		t.Fatalf("overlapping 2-vs-2 tie unexpectedly passed quorum with USD=%g", got)
+	}
+	if !slices.Contains(failed, "USD") {
+		t.Fatalf("USD missing from failed=%v on overlapping tie", failed)
+	}
+
+	// Clear 3-vs-1 majority still passes cleanly.
+	rates, failed, err = Reconcile([]SourceSnapshot{
+		{Source: "a", Rates: map[string]float64{"USD": 1.00}},
+		{Source: "b", Rates: map[string]float64{"USD": 1.00}},
+		{Source: "c", Rates: map[string]float64{"USD": 1.00}},
+		{Source: "d", Rates: map[string]float64{"USD": 2.00}},
+	}, 2)
+	if err != nil {
+		t.Fatalf("Reconcile 3-vs-1 error: %v", err)
+	}
+	if rates["USD"] != 1.00 || len(failed) != 0 {
+		t.Fatalf("3-vs-1 got rates=%v failed=%v, want USD=1.00 and empty failed", rates, failed)
+	}
+}
+
+func TestReconcileRejectsDuplicateSourceNames(t *testing.T) {
+	// Same provider (different case/whitespace) must not satisfy minAgree=2 alone.
+	_, _, err := Reconcile([]SourceSnapshot{
+		{Source: "er-api", Rates: map[string]float64{"USD": 1.08}},
+		{Source: " ER-API ", Rates: map[string]float64{"USD": 1.08}},
+	}, 2)
+	if !errors.Is(err, ErrDuplicateSource) {
+		t.Fatalf("duplicate source err = %v, want ErrDuplicateSource", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 )
 
 // QuorumTolerance is the maximum relative spread allowed between two sources'
@@ -18,6 +19,10 @@ const QuorumTolerance = 0.005
 // ErrInsufficientSources is returned when fewer than minAgree snapshots are
 // supplied, so quorum can never be reached for any currency.
 var ErrInsufficientSources = errors.New("fx: insufficient sources for quorum")
+
+// ErrDuplicateSource is returned when two snapshots share the same non-empty
+// provider identifier, which would otherwise let one source vote twice.
+var ErrDuplicateSource = errors.New("fx: duplicate source in quorum")
 
 // SourceSnapshot is one provider's full EUR-base rate table for a given date.
 type SourceSnapshot struct {
@@ -49,6 +54,20 @@ func Reconcile(snaps []SourceSnapshot, minAgree int) (rates map[string]float64, 
 	}
 	if len(snaps) < minAgree {
 		return nil, nil, fmt.Errorf("%w: have %d, need %d", ErrInsufficientSources, len(snaps), minAgree)
+	}
+
+	// Reject duplicate non-empty provider names so a single source cannot
+	// satisfy minAgree by voting twice.
+	seenSources := make(map[string]struct{}, len(snaps))
+	for _, snap := range snaps {
+		src := strings.ToLower(strings.TrimSpace(snap.Source))
+		if src == "" {
+			continue
+		}
+		if _, dup := seenSources[src]; dup {
+			return nil, nil, fmt.Errorf("%w: %q", ErrDuplicateSource, src)
+		}
+		seenSources[src] = struct{}{}
 	}
 
 	// Collect every currency seen across all snapshots, and per-currency the
@@ -99,13 +118,25 @@ func largestAgreeingCluster(vals []float64) []float64 {
 	sort.Float64s(sorted)
 
 	var best []float64
+	bestMedian := 0.0
+	ambiguous := false
 	for i := 0; i < len(sorted); i++ {
 		for j := i + 1; j <= len(sorted); j++ {
 			window := sorted[i:j]
-			if windowAgrees(window) && len(window) > len(best) {
+			if !windowAgrees(window) {
+				continue
+			}
+			if len(window) > len(best) {
 				best = window
+				bestMedian = median(window)
+				ambiguous = false
+			} else if len(window) == len(best) && len(best) >= 2 && median(window) != bestMedian {
+				ambiguous = true
 			}
 		}
+	}
+	if ambiguous {
+		return nil
 	}
 
 	out := make([]float64, len(best))
