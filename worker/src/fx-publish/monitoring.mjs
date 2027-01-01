@@ -26,7 +26,8 @@ export const DAILY_PUBLISH_MONITOR_CONFIG = {
 }
 
 export function createPublishMonitoring(env, sdk, { writeLine = defaultWriteLine } = {}) {
-  const enabled = Boolean(env.SENTRY_DSN)
+  const dsn = typeof env?.SENTRY_DSN === 'string' ? env.SENTRY_DSN.trim() : ''
+  const enabled = dsn.length > 0 && Boolean(sdk && typeof sdk === 'object')
   const explicitRelease = typeof env?.SENTRY_RELEASE === 'string' ? env.SENTRY_RELEASE.trim() : ''
   const cfVersionId = typeof env?.CF_VERSION_METADATA?.id === 'string' ? env.CF_VERSION_METADATA.id.trim() : ''
   const runtime = {
@@ -119,12 +120,15 @@ export function createPublishMonitoring(env, sdk, { writeLine = defaultWriteLine
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       let reason = 'flush_unconfirmed'
       try {
-        sdk.captureCheckIn({
+        const payload = {
           checkInId,
           monitorSlug: DAILY_PUBLISH_MONITOR_SLUG,
-          status,
-          duration
-        })
+          status
+        }
+        if (typeof duration === 'number' && Number.isFinite(duration)) {
+          payload.duration = Math.max(0, duration)
+        }
+        sdk.captureCheckIn(payload)
         const flushed = await sdk.flush(2_000)
         if (flushed === true) return true
       } catch {
