@@ -8,6 +8,24 @@
 
 Daily foreign-exchange rate publisher and edge-computed Cloudflare Worker gateway covering 166 currencies for [Resplit](https://www.resplit.app).
 
+## Which rate goes on a receipt when Tuesday is missing?
+
+From a clone, run this with Node.js 22.12+ or 24+. No install, account, or network connection is needed.
+
+```sh
+node scripts/quote-offline.mjs
+```
+
+The example puts Monday and Wednesday fixtures into an in-memory R2 bucket. It asks the same quote function as the Worker for **100 USD in JPY** on all three days.
+
+| Receipt date | Rate used | Rounded JPY | Result |
+| --- | --- | ---: | --- |
+| Oct 12 | Oct 12 | 15,822 | `exact` |
+| Oct 13 | Oct 12 | 15,822 | `prior_day_fallback` |
+| Oct 14 | Oct 14 | 15,831 | `exact` |
+
+Tuesday uses the last available earlier rate. Show the user the returned `warning` and `resolvedDate` so they can tell which day was used. These are test rates. Only the display amount is rounded. The example exits nonzero if the dates, warning, or cross-rate disagree with the fixtures.
+
 ## Overview
 
 Resplit FX stores **one compact SHA-256-hashed EUR-base snapshot per day (~4 KB/day)** in Cloudflare R2 and computes cross-rates (`to / from`) deterministically at the Worker edge in binary64 IEEE-754 arithmetic. Write credentials stay isolated in the publisher Worker, separate from the public read gateway.
