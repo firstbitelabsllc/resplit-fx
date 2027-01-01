@@ -129,7 +129,7 @@ function sanitizeUrlString(rawUrl, envSecrets = []) {
   let out = rawUrl
   const cut = out.search(/[?#]/)
   if (cut !== -1) out = out.slice(0, cut)
-  out = out.replace(/^(https?:\/\/)[^/@\s]+@/i, '$1')
+  out = out.replace(/^(https?:\/\/)[^/\s]+@/i, '$1')
   out = out.replace(/(\/accounts\/)[^/\s?#]+(?=\/|$)/gi, '$1[Filtered]')
   return scrubSensitiveText(out, envSecrets)
 }
@@ -301,6 +301,9 @@ function scrubSentryEvent(event, envSecrets = []) {
       .map(crumb => scrubSentryBreadcrumb(crumb, envSecrets))
       .filter(Boolean)
   }
+  if (typeof event.transaction === 'string') {
+    event.transaction = sanitizeTextAndUrls(event.transaction, envSecrets)
+  }
   if (typeof event.message === 'string') {
     event.message = sanitizeTextAndUrls(event.message, envSecrets)
   }
@@ -443,16 +446,19 @@ function applySentrySpanHeaderAllowlist(data, envSecrets = []) {
  * @returns {boolean}
  */
 function isFxMonitoringEnabled(env) {
-  return Boolean(env.SENTRY_DSN)
+  return typeof env?.SENTRY_DSN === 'string' && env.SENTRY_DSN.trim().length > 0
 }
 
 /**
- * @param {{ SENTRY_TRACES_RATE?: string }} env
+ * @param {{ SENTRY_TRACES_RATE?: string } | undefined} env
  * @returns {number}
  */
 function resolveTracesSampleRate(env) {
-  const raw = env.SENTRY_TRACES_RATE
-  if (raw === undefined || raw === null || raw === '') {
+  const raw = env?.SENTRY_TRACES_RATE
+  if (raw === undefined || raw === null) {
+    return DEFAULT_TRACES_SAMPLE_RATE
+  }
+  if (typeof raw === 'string' && raw.trim() === '') {
     return DEFAULT_TRACES_SAMPLE_RATE
   }
   const parsed = Number(raw)
@@ -469,9 +475,9 @@ function resolveTracesSampleRate(env) {
 // third-party upstream endpoints — leaking trace ids. Inbound trace
 // continuation (iOS/web → worker) is unaffected; this governs OUTBOUND only.
 const TRACE_PROPAGATION_TARGETS = [
-  // Anchored on `//` (URL host start) so `resplit.app.evil.com` does NOT match
-  // and a bare host with no subdomain still does.
-  /\/\/([a-z0-9-]+\.)*resplit\.app(\/|:|$)/,
+  // Anchored to scheme + authority so third-party paths/queries containing
+  // `//resplit.app` or lookalike hosts (`resplit.app.evil.com`) never match.
+  /^https?:\/\/([a-z0-9-]+\.)*resplit\.app(?::\d+)?(?:\/|\?|#|$)/i,
 ]
 
 /**
