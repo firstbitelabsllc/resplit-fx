@@ -160,9 +160,12 @@ function collectSignals(quote, history, freshness) {
  * `archiveLatestLagDays` stays in here on purpose: if the archive's newest date
  * trails the anchor (or is missing), today's rates really are stale or invalid.
  */
-function computeQuoteMismatchCount(quote, freshness) {
+export function computeQuoteMismatchCount(quote, freshness) {
   let count = 0
-  if (quote?.resolutionKind !== 'exact') {
+  if (
+    quote?.resolutionKind !== 'exact' ||
+    (freshness.quoteResolvedLagDays !== null && freshness.quoteResolvedLagDays > 0)
+  ) {
     count += 1
   }
   if (!(typeof quote?.rate === 'number' && Number.isFinite(quote.rate) && quote.rate > 0)) {
@@ -177,9 +180,12 @@ function computeQuoteMismatchCount(quote, freshness) {
   return count
 }
 
-function computeMismatchCount(quote, history, freshness) {
+export function computeMismatchCount(quote, history, freshness) {
   let mismatchCount = history.coverage.missingDayCount + history.coverage.archiveGapCount
-  if (quote?.resolutionKind !== 'exact') {
+  if (
+    quote?.resolutionKind !== 'exact' ||
+    (freshness.quoteResolvedLagDays !== null && freshness.quoteResolvedLagDays > 0)
+  ) {
     mismatchCount += 1
   }
   if (!(typeof quote?.rate === 'number' && Number.isFinite(quote.rate) && quote.rate > 0)) {

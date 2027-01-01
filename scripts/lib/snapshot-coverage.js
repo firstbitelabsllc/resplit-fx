@@ -77,7 +77,7 @@ function validateSnapshotCoverage(snapshot) {
   const { source } = coverage
   ensure(hasExactKeys(source, SOURCE_KEYS), `${label}: source must contain exactly ${SOURCE_KEYS.join(', ')}`)
   ensure(
-    typeof source.url === 'string' && source.url.startsWith('https://') && source.url.includes(snapshot.date),
+    isDatedHttpsUrl(source.url, snapshot.date),
     `${label}: source url must be an https dated-source URL naming ${snapshot.date}`
   )
   ensure(isSha256(source.sha256), `${label}: source sha256 must be 64 lowercase hex characters`)
@@ -120,6 +120,23 @@ function isSortedUniqueCodeList(codes) {
 
 function isPositiveRate(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+function isDatedHttpsUrl(value, date) {
+  if (typeof value !== 'string' || /[\u0000-\u001f\s]/.test(value) || !value.includes(date)) {
+    return false
+  }
+  try {
+    const parsed = new URL(value)
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname.length > 0 &&
+      parsed.username === '' &&
+      parsed.password === ''
+    )
+  } catch {
+    return false
+  }
 }
 
 function isSha256(value) {
